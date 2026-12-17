@@ -194,3 +194,14 @@ This is additive; no existing contract changes:
   A durable `ProjectionStore` adapter must implement `acquireLock` atomically
   and return `false` when another live owner holds the lock. There is no data
   migration: failed/lost-lock runs now simply leave the slot to the new owner.
+
+## Pointer moves during a run
+
+`promoteProjection` and `rollbackProjection` do not take the replay lock, so an
+operator can move the pointer while a replay is running:
+
+- A run that promotes records the version that is live at that moment as the
+  rollback target, not the one that was live when it started.
+- If the version being caught up is promoted mid-run, the run stops writing it
+  batch by batch and commits once, after validation. If it fails, readers keep
+  the slot they had.

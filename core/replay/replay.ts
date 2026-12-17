@@ -183,6 +183,12 @@ export async function replayProjection<S>(
     return failure("replay_in_progress", { checkpoint, message: `another replay holds the lock for ${name}`, retries: 0 });
   }
 
+  /**
+   * True once another operator has promoted this version while the run was in
+   * flight. A slot readers are using is only ever committed after validation.
+   */
+  const becameLive = () => !live && deps.store.getActive(name)?.version === version;
+
   const writeSlot = (status: ProjectionSlot["status"]) =>
     deps.store.putSlot<S>({ name, version, state, checkpoint, status, eventsApplied, updatedAt: new Date(now()).toISOString() });
 
@@ -220,7 +226,7 @@ export async function replayProjection<S>(
    * run that lost it must leave the new owner's slot untouched.
    */
   const halt = (code: ReplayErrorCode, detail: Omit<ReplayFailure, "runId" | "projection" | "version" | "checkpoint" | "retries">) => {
-    if (commitPerBatch && ownsLock()) writeSlot("failed");
+    if (commitPerBatch && !becameLive() && ownsLock()) writeSlot("failed");
     return failure(code, { checkpoint, retries, ...detail });
   };
 
@@ -307,7 +313,7 @@ export async function replayProjection<S>(
       }
 
       if (!ownsLock()) return lostLock();
-      if (commitPerBatch) writeSlot("building");
+      if (commitPerBatch && !becameLive()) writeSlot("building");
     }
 
     if (!ownsLock()) return lostLock();
@@ -320,8 +326,11 @@ export async function replayProjection<S>(
     if (!opts.dryRun) {
       writeSlot("ready");
       status = "ready";
-      if (opts.promote && !live) {
-        deps.store.setActive(name, { version, previousVersion: active?.version });
+      // Re-read the pointer: promote and rollback do not take the replay lock,
+      // so it may have moved since the run started.
+      const current = deps.store.getActive(name);
+      if (opts.promote && !live && current?.version !== version) {
+        deps.store.setActive(name, { version, previousVersion: current?.version });
         status = "promoted";
       }
     }

@@ -28,8 +28,8 @@ Every entry carries a user-facing `userMessage`. It never contains hosts, status
 ## Behavior
 
 1. **Retry.** The primary is tried up to the entry's attempt count, with exponential backoff (`base × 2^(n-1)`). An `invalid_response` (an HTTP 4xx other than 429, or unparsable JSON) is not retried: the upstream answered, and asking again returns the same thing.
-2. **Health.** Each exhausted call counts as one failure. One or more consecutive failures mean `degraded`; reaching the threshold (default 3) means `down`. Any success resets the count to `healthy`.
-3. **Circuit.** While a dependency is `down`, the primary is skipped and the call goes straight to the fallback. After the recovery window (default 30 s) one probe attempt is allowed: success closes the circuit, failure keeps it open for another window.
+2. **Health.** A 400, 404, 410 or 422 rejects one request from a dependency that is up, so it resets the count instead of adding to it (a missing account must not open the circuit for everyone). The call still ends in the fallback or the error as before. Every other exhausted call counts as one failure. One or more consecutive failures mean `degraded`; reaching the threshold (default 3) means `down`. Any success resets the count to `healthy`.
+3. **Circuit.** While a dependency is `down`, the primary is skipped and the call goes straight to the fallback. After the recovery window (default 30 s) one probe attempt is allowed, and calls that arrive while it is unanswered go to the fallback: success closes the circuit, failure keeps it open for another window.
 4. **Fallback.** It runs only when the strategy is not `none` and the caller supplied one. The result is marked `source: "fallback"` with the `userMessage` to show.
 5. **Failure.** With no usable fallback, the call returns `dependency_unavailable` (or `fallback_failed` if the substitute threw), with `{ dependency, failureMode, strategy, userMessage }` as detail.
 

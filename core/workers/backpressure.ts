@@ -314,6 +314,19 @@ export function createBoundedEnqueueGate(
       return ok(job);
     }
 
+    // A dedupe match adds no job: answer it before capacity is considered, so a
+    // duplicate is neither rejected nor allowed to evict unrelated work.
+    const duplicate = input.dedupeKey
+      ? framework
+          .inspect()
+          .find(
+            (job) =>
+              job.dedupeKey === input.dedupeKey &&
+              (job.status === "queued" || job.status === "retrying")
+          )
+      : undefined;
+    if (duplicate) return ok(duplicate);
+
     const live = countLive(framework, prefix);
 
     if (live < maxConcurrent) {

@@ -394,19 +394,21 @@ export interface WorkerFrameworkOptions {
    *
    * Usage:
    * ```ts
-   * const analyticsGate = createBoundedEnqueueGate(framework, {
+   * const gates: BoundedEnqueueGate[] = [];
+   * const framework = createWorkerFramework({}, { gates });
+   * // The gate counts this framework's jobs, so it is created second.
+   * gates.push(createBoundedEnqueueGate(framework, {
    *   label: "analytics",
-   *   maxConcurrent: 4,
-   *   overflowPolicy: "drop_oldest"
-   * });
-   * const framework = createWorkerFramework({}, { gates: [analyticsGate] });
+   *   maxConcurrent: 4
+   * }));
    * ```
    *
    * Operational notes:
    * - Gates are evaluated before the idempotency and quota checks in `submit()`,
    *   so a rejected job never spends quota.
-   * - A gate refusal returns `backpressure_full` from both `enqueue` and
-   *   `submit`, distinguishable from a quota or idempotency failure.
+   * - A gate refusal returns `backpressure_full` from `submit` (and from the
+   *   gate's own `enqueue`), distinguishable from a quota or idempotency
+   *   failure. `framework.enqueue` is not gated.
    * - Removing a gate from the options array on the next framework instance
    *   restores unbounded behaviour with no state migration required.
    */
@@ -716,13 +718,6 @@ export function createWorkerFramework(
       const violation = validateJobInput(input);
       if (violation) return err("invalid_job_input", violation);
 
-      const gate = findGate(input.operation);
-      if (gate) {
-        const { live, maxConcurrent } = gate.stats();
-        if (live >= maxConcurrent) {
-          return err("backpressure_full");
-        }
-      }
       const begun = idempotencyStore.begin({
         key: input.idempotencyKey,
         operation: "worker.enqueue",
@@ -747,6 +742,19 @@ export function createWorkerFramework(
           return err("idempotency_not_found");
         }
         return ok({ job, replayed: true, record: recorded });
+      }
+
+      // The gate is checked after the replay branch, so retrying a submission
+      // that was already admitted is answered even while the gate is full. A
+      // dedupe match adds no job, so it needs no free slot either.
+      const gate = findGate(input.operation);
+      if (gate && !(input.dedupeKey && findingDedupe(jobs, input.dedupeKey))) {
+        const { live, maxConcurrent } = gate.stats();
+        if (live >= maxConcurrent) {
+          // Released so the same key can be retried once a slot opens.
+          idempotencyStore.abandon(input.idempotencyKey!);
+          return err("backpressure_full");
+        }
       }
 
       // A replay above is free; only a submission that creates a job is charged.
@@ -791,6 +799,9 @@ export function createWorkerFramework(
       const due = [...jobs.values()].filter((job) => isDue(job, now));
 
       for (const job of due) {
+        // An earlier handler in this pass may have dead-lettered this job, for
+        // example by enqueueing through a `drop_oldest` gate.
+        if (!isDue(job, now)) continue;
         summary.ran += 1;
         const settled = runJob(job);
         // An async handler has not finished yet, so its outcome is counted when
@@ -819,7 +830,10 @@ export function createWorkerFramework(
       const inherited = [...jobs.values()].filter((job) => job.status === "running");
       const counted = new Set<string>();
 
+      const started: JobPayload[] = [];
       for (const job of due) {
+        if (!isDue(job, now)) continue;
+        started.push(job);
         summary.ran += 1;
         counted.add(job.id);
         const settled = runJob(job);
@@ -829,7 +843,7 @@ export function createWorkerFramework(
       // Await every handler still running, not only the ones this call started.
       await Promise.all([...inFlightSet]);
 
-      for (const job of due) bumpSummary(summary, job);
+      for (const job of started) bumpSummary(summary, job);
       for (const job of inherited) {
         if (counted.has(job.id)) continue;
         counted.add(job.id);

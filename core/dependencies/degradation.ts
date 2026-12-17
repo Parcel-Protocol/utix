@@ -17,7 +17,8 @@
  *    upstream answered, and asking again returns the same bad payload.
  * 3. Success records recovery (the dependency is `healthy` again). Exhausted
  *    failure records the failure mode, then the fallback runs if the matrix
- *    allows one and the caller supplied it.
+ *    allows one and the caller supplied it. A 400, 404, 410 or 422 rejects
+ *    this request, not the dependency, and does not count against its health.
  * 4. Without a usable fallback the call fails with a stable error code plus
  *    the matrix's user-facing message, which never contains upstream detail.
  *
@@ -216,6 +217,17 @@ const DEFAULT_THRESHOLD = 3;
 const DEFAULT_RECOVERY_MS = 30_000;
 const OVERRIDE_PERMISSION = "admin:health" as const;
 
+/** Statuses that reject one request from a dependency that is otherwise up. */
+const REQUEST_ERROR_STATUSES: readonly number[] = [400, 404, 410, 422];
+
+function isRequestError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const status =
+    (error as { status?: unknown }).status ??
+    (error as { response?: { status?: unknown } }).response?.status;
+  return typeof status === "number" && REQUEST_ERROR_STATUSES.includes(status);
+}
+
 interface MutableState {
   consecutiveFailures: number;
   lastFailureMode: FailureMode | null;
@@ -233,6 +245,8 @@ export function createDegradationTracker(options: DegradationTrackerOptions = {}
   const now = options.now ?? Date.now;
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const states = new Map<DependencyId, MutableState>();
+  /** Dependencies with a half-open probe in flight. */
+  const probing = new Set<DependencyId>();
 
   function entry(id: DependencyId): DependencyMatrixEntry {
     return options.matrix?.[id] ?? DEGRADATION_MATRIX[id];
@@ -293,7 +307,8 @@ export function createDegradationTracker(options: DegradationTrackerOptions = {}
     if (state.override) return state.override.level === "down" ? "open" : "closed";
     if (state.level !== "down") return "closed";
     if (state.lastFailureAt === null || now() - state.lastFailureAt >= recoveryWindowMs) {
-      return "half_open";
+      // Callers arriving while the probe is unanswered get the fallback.
+      return probing.has(id) ? "open" : "half_open";
     }
     return "open";
   }
@@ -332,20 +347,26 @@ export function createDegradationTracker(options: DegradationTrackerOptions = {}
 
       const mode = circuit(id);
       if (mode !== "open") {
+        if (mode === "half_open") probing.add(id);
+        let requestError = false;
         const maxAttempts = mode === "half_open" ? 1 : Math.max(1, matrixEntry.retry.maxAttempts);
         while (attempts < maxAttempts) {
           attempts += 1;
           try {
             const value = await primary();
             recordSuccess(id);
+            if (mode === "half_open") probing.delete(id);
             return ok({ value, source: "primary", attempts });
           } catch (error) {
             lastMode = classifyFailure(error);
+            requestError = isRequestError(error);
             if (lastMode === "invalid_response" || attempts >= maxAttempts) break;
             await sleep(matrixEntry.retry.baseDelayMs * 2 ** (attempts - 1));
           }
         }
-        recordFailure(id, lastMode ?? "unavailable");
+        if (requestError) recordSuccess(id);
+        else recordFailure(id, lastMode ?? "unavailable");
+        if (mode === "half_open") probing.delete(id);
       }
 
       const failure: FallbackFailure = {

@@ -60,7 +60,11 @@ Alternatively, pass gates directly to the framework factory. `submit()` will the
 check gate capacity before spending idempotency/quota:
 
 ```ts
-const framework = createWorkerFramework({}, { gates: [analyticsGate] });
+const gates: BoundedEnqueueGate[] = [];
+const framework = createWorkerFramework({}, { gates });
+// The gate counts this framework's jobs, so create it second.
+const analyticsGate = createBoundedEnqueueGate(framework, { label: "analytics", maxConcurrent: 4 });
+gates.push(analyticsGate);
 
 const result = framework.submit({
   operation: "analytics.aggregate",
@@ -79,6 +83,13 @@ gate's `overflowPolicy`. Idempotency keys require deterministic outcomes;
 dropping-and-replacing a job whose key is already recorded would produce an
 inconsistent replay. Use the gate's `enqueue()` directly when you want
 `drop_oldest`.
+
+A full gate does not refuse a submission that adds no job: replaying an
+already-admitted idempotency key returns the original job, and a matching
+`dedupeKey` returns the queued one (the gate's `enqueue()` does the same, and
+evicts nothing). A refused `submit()` releases its idempotency key, so the same
+key succeeds once a slot opens. A drain skips any job evicted earlier in the
+same pass. `framework.enqueue()` itself is not gated.
 
 ## Adjusting capacity at runtime
 

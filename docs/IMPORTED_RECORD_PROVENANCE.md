@@ -18,6 +18,27 @@ signer ID/signature.
 - **Tampering:** verification recomputes the canonical digest and rejects
   changed record data.
 
+## What a signature covers
+
+Envelopes are written as schema `1.1`, whose signature covers the schema
+version, source, import time, digest, algorithm and signer ID. Supplying a
+verifier requires a signature, so an envelope with its signature removed is
+refused. If the signer throws, the import returns `provenance_signing_failed`
+and can be retried.
+
+Records are hashed as JSON. Values with `toJSON` (such as `Date`) use it;
+non-finite numbers, `Map`, `Set`, functions and other values JSON would flatten
+are rejected with `provenance_record_invalid`.
+
+## Migration from 1.0
+
+Stored `1.0` envelopes still verify with their original `source:digest`
+signature payload; their `importedAt` and `signerId` are not protected, so
+re-sign them if that matters. One exception: a `1.0` envelope for a record that
+holds a `Date`, `Map`, `Set` or non-finite number no longer verifies, because
+its digest never covered that value. Re-import such records. Verifiers must
+accept the new signature payload for `1.1`.
+
 ## Rollback
 
 Provenance is additive. If signature verification is not available, digest
