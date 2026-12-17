@@ -28,7 +28,7 @@ test run.
 - Code: `core/diagnostics/diagnostics.ts`, `core/diagnostics/checks.ts`, `core/diagnostics/runner.ts`
 - Docs: `docs/CONTRIBUTOR_DIAGNOSTICS_COMMAND.md`
 - Tests: `core/diagnostics/__tests__/diagnostics.test.ts`, `core/diagnostics/__tests__/diagnostics-command.test.ts`, `core/diagnostics/__tests__/contributor-diagnostics-gate.test.ts`
-- Paths: normal (all categories evaluated), failure (secret keys, malformed URLs and embedded credentials flagged), retry (re-running after a fix reports the new state; see the command docs), authorization (missing actor or missing `diagnostics:run` permission returns an authorization failure with no checks run).
+- Paths: normal (all categories evaluated), failure (secret keys, malformed URLs and embedded credentials flagged), retry (options accept `maxAttempts` and `retryDelayMs` for transient failures; the test checks the options are accepted, not that a re-run changes the result), authorization (missing actor or missing `diagnostics:run` permission returns an authorization failure with no checks run).
 
 ## #519 Keyboard and async-status accessibility tests
 
