@@ -19,10 +19,14 @@ import { hasPermission } from "@/core/auth/types";
 import { err, ok, type Result } from "@/core/result/result";
 import {
   clearEmergencyDisable,
+  clearGlobalEmergencyKillSwitch,
   configureRollout,
   getEmergencyDisableRecord,
+  getRolloutStatus,
+  isEmergencyDisabled,
   isFeatureEnabled,
   triggerEmergencyDisable,
+  triggerGlobalEmergencyKillSwitch,
   type EmergencyDisableRecord,
   type FeatureFlag,
   type RolloutConfig,
@@ -278,6 +282,68 @@ export class RolloutGuard<T = unknown> {
   public getLastRollbackReport(): RollbackVerificationReport | null {
     return this.lastReport;
   }
+
+  /**
+   * Executes `fn` only when the rollout guard allows `context`.
+   * Automatically records success/failure and trips rollback if thresholds breach.
+   */
+  public async execute<R, E extends string = string>(
+    context: RolloutContext | undefined,
+    fn: () => Result<R, E> | Promise<Result<R, E>>
+  ): Promise<Result<R, E | "rollout_disabled" | "rollout_execution_failed">> {
+    if (!this.isEnabled(context)) {
+      return err("rollout_disabled");
+    }
+    try {
+      const outcome = await fn();
+      if (outcome.ok) {
+        this.recordSuccess();
+      } else {
+        this.recordFailure(`operation_failed:${outcome.code}`);
+      }
+      return outcome;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "unexpected_error";
+      this.recordFailure(message);
+      return err("rollout_execution_failed", message);
+    }
+  }
+
+  /**
+   * Authorized recovery path after a guard trip: verifies consistency checks pass
+   * before clearing the kill switch and re-arming metrics.
+   */
+  public resetAfterRecovery(
+    auth: AuthContext,
+    reason: string
+  ): Result<boolean, "permission_denied" | "reason_required" | "recovery_inconsistent"> {
+    if (!canOperateKillSwitch(auth)) {
+      auditKillSwitch(this.scope.flag, auth, "clear", "denied", reason, "permission_denied");
+      return err("permission_denied");
+    }
+    const trimmed = reason?.trim();
+    if (!trimmed) return err("reason_required");
+
+    const state = this.options.stateProvider ? this.options.stateProvider() : undefined;
+    if (state !== undefined && this.options.consistencyChecks) {
+      for (const check of this.options.consistencyChecks) {
+        const res = check.check(state);
+        if (!res.valid) {
+          auditKillSwitch(this.scope.flag, auth, "clear", "denied", trimmed, "recovery_inconsistent");
+          return err("recovery_inconsistent", `${check.name}: ${res.violation ?? "invariant failed"}`);
+        }
+      }
+    }
+
+    const wasTripped = this.tripped;
+    this.tripped = false;
+    this.successes = 0;
+    this.failures = 0;
+    this.consecutiveFailures = 0;
+    clearEmergencyDisable(this.scope.flag);
+    auditKillSwitch(this.scope.flag, auth, "clear", "allowed", trimmed);
+    return ok(wasTripped);
+  }
 }
 
 /**
@@ -374,4 +440,108 @@ export function authorizedClearEmergencyDisable(
     auditKillSwitch(flag, auth, "clear", "allowed");
   }
   return ok(wasActive);
+}
+
+export type RolloutConfigError = "permission_denied" | "invalid_rollout_config";
+
+export interface AuthorizedRolloutConfigOutcome {
+  readonly flag: FeatureFlag;
+  readonly previousConfig: RolloutConfig | null;
+  readonly appliedConfig: RolloutConfig;
+}
+
+function validateRolloutConfig(config: RolloutConfig): string[] {
+  const issues: string[] = [];
+  if (config.percentage !== undefined) {
+    if (typeof config.percentage !== "number" || !Number.isFinite(config.percentage) || config.percentage < 0 || config.percentage > 100) {
+      issues.push("percentage must be a finite number between 0 and 100");
+    }
+  }
+  if (config.errorThresholdPercent !== undefined) {
+    if (
+      typeof config.errorThresholdPercent !== "number" ||
+      !Number.isFinite(config.errorThresholdPercent) ||
+      config.errorThresholdPercent <= 0 ||
+      config.errorThresholdPercent > 100
+    ) {
+      issues.push("errorThresholdPercent must be a finite number in (0, 100]");
+    }
+  }
+  if (config.minErrorSamples !== undefined) {
+    if (!Number.isInteger(config.minErrorSamples) || config.minErrorSamples < 1) {
+      issues.push("minErrorSamples must be a positive integer");
+    }
+  }
+  if (config.allowedNetworks !== undefined) {
+    for (const net of config.allowedNetworks) {
+      if (net !== "testnet" && net !== "mainnet") {
+        issues.push(`unsupported network "${String(net)}"`);
+      }
+    }
+  }
+  if (config.allowlist && config.blocklist) {
+    const blocked = new Set(config.blocklist);
+    for (const id of config.allowlist) {
+      if (blocked.has(id)) {
+        issues.push(`subject "${id}" cannot appear in both allowlist and blocklist`);
+      }
+    }
+  }
+  return issues;
+}
+
+/**
+ * Validates and applies a rollout configuration on behalf of an authorized operator,
+ * returning the previous configuration for rollback.
+ */
+export function authorizedConfigureRollout(
+  flag: FeatureFlag,
+  auth: AuthContext,
+  config: RolloutConfig
+): Result<AuthorizedRolloutConfigOutcome, RolloutConfigError, readonly string[]> {
+  if (!hasPermission(auth.role, "admin:config")) {
+    auditKillSwitch(flag, auth, "disable", "denied", "configure_rollout", "permission_denied");
+    return err("permission_denied");
+  }
+  const issues = validateRolloutConfig(config);
+  if (issues.length > 0) {
+    return err("invalid_rollout_config", issues);
+  }
+  const previousConfig = getRolloutStatus(flag).config;
+  const appliedConfig: RolloutConfig = { ...config };
+  configureRollout(flag, appliedConfig);
+  recordAudit({
+    action: "admin.config_changed",
+    actor: { kind: auth.role === "maintainer" ? "maintainer" : "system", id: auth.userId ?? auth.role },
+    scope: "maintainer",
+    target: { kind: "feature_flag", id: flag },
+    outcome: "allowed",
+    before: previousConfig ?? undefined,
+    after: appliedConfig as Record<string, unknown>
+  });
+  return ok({ flag, previousConfig, appliedConfig });
+}
+
+/**
+ * Authorized global kill-switch toggle with mandatory reason on enable and audit logging.
+ */
+export function authorizedGlobalKillSwitch(
+  auth: AuthContext,
+  enable: boolean,
+  options: { readonly reason?: string } = {}
+): Result<{ readonly active: boolean }, EmergencyDisableError> {
+  if (!canOperateKillSwitch(auth)) {
+    auditKillSwitch("*", auth, enable ? "disable" : "clear", "denied", options.reason, "permission_denied");
+    return err("permission_denied");
+  }
+  if (enable) {
+    const reason = options.reason?.trim();
+    if (!reason) return err("reason_required");
+    triggerGlobalEmergencyKillSwitch({ reason, actor: auth.userId ?? auth.role });
+    auditKillSwitch("*", auth, "disable", "allowed", reason);
+    return ok({ active: true });
+  }
+  clearGlobalEmergencyKillSwitch();
+  auditKillSwitch("*", auth, "clear", "allowed", options.reason);
+  return ok({ active: false });
 }
