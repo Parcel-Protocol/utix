@@ -20,6 +20,7 @@ export type TransferAuditAction =
   | "accepted"
   | "cancelled"
   | "rejected"
+  | "extended"
   | "expired"
   | "swept";
 
@@ -43,6 +44,7 @@ export interface OwnershipTransferAuditEvent {
 export type OwnershipErrorCode =
   | "unauthorized_not_owner"
   | "unauthorized_not_recipient"
+  | "unauthorized_sweep"
   | "cannot_transfer_to_self"
   | "invalid_recipient"
   | "invalid_owner"
@@ -116,6 +118,36 @@ export interface RejectOwnershipTransferParams {
   readonly correlationId?: string;
   readonly idempotencyKey?: string;
   readonly now?: number | Date;
+}
+
+export interface ExtendOwnershipTransferExpiryParams {
+  readonly transferId: string;
+  readonly actor: OwnershipActor;
+  readonly expiresInMs: number;
+  readonly reason?: string;
+  readonly correlationId?: string;
+  readonly idempotencyKey?: string;
+  readonly now?: number | Date;
+}
+
+export interface OwnershipExpirySnapshot {
+  readonly transferId: string;
+  readonly status: OwnershipTransferStatus;
+  readonly expiresAt: string;
+  readonly remainingMs: number;
+  readonly isExpired: boolean;
+}
+
+export interface AuthorizedSweepParams {
+  readonly actor: OwnershipActor;
+  readonly now?: number | Date;
+  readonly correlationId?: string;
+}
+
+export interface AuthorizedSweepResult {
+  readonly expiredCount: number;
+  readonly expiredIds: readonly string[];
+  readonly sweptAt: string;
 }
 
 export interface QueryOwnershipTransfersFilter {

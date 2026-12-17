@@ -13,10 +13,14 @@ import { measureSync, newCorrelationId } from "@/core/telemetry/telemetry";
 import { createIdempotencyStore, type IdempotencyStore } from "@/core/idempotency/idempotency";
 import type {
   AcceptOwnershipTransferParams,
+  AuthorizedSweepParams,
+  AuthorizedSweepResult,
   CancelOwnershipTransferParams,
+  ExtendOwnershipTransferExpiryParams,
   InitiateOwnershipTransferParams,
   OwnershipActor,
   OwnershipErrorCode,
+  OwnershipExpirySnapshot,
   OwnershipResult,
   OwnershipTransferAuditEvent,
   OwnershipTransferProposal,
@@ -195,6 +199,9 @@ export class OwnershipTransferStore {
   public initiate(params: InitiateOwnershipTransferParams): OwnershipResult<OwnershipTransferProposal> {
     const correlationId = params.correlationId ?? newCorrelationId();
     const nowMs = this.resolveNowMs(params.now);
+    if (!Number.isFinite(nowMs)) {
+      return err("invalid_expiry_window");
+    }
 
     let claimed = false;
     const result = measureSync(
@@ -245,7 +252,7 @@ export class OwnershipTransferStore {
 
         // 5. Expiry Window Validation
         const expiresInMs = params.expiresInMs ?? DEFAULT_EXPIRY_MS;
-        if (expiresInMs < MIN_EXPIRY_MS || expiresInMs > MAX_EXPIRY_MS) {
+        if (!Number.isFinite(expiresInMs) || expiresInMs < MIN_EXPIRY_MS || expiresInMs > MAX_EXPIRY_MS) {
           return err("invalid_expiry_window");
         }
 
@@ -322,6 +329,9 @@ export class OwnershipTransferStore {
   public accept(params: AcceptOwnershipTransferParams): OwnershipResult<OwnershipTransferProposal> {
     const correlationId = params.correlationId ?? newCorrelationId();
     const nowMs = this.resolveNowMs(params.now);
+    if (!Number.isFinite(nowMs)) {
+      return err("invalid_expiry_window");
+    }
 
     let claimed = false;
     const result = measureSync(
@@ -411,11 +421,29 @@ export class OwnershipTransferStore {
   public cancel(params: CancelOwnershipTransferParams): OwnershipResult<OwnershipTransferProposal> {
     const correlationId = params.correlationId ?? newCorrelationId();
     const nowMs = this.resolveNowMs(params.now);
+    if (!Number.isFinite(nowMs)) {
+      return err("invalid_expiry_window");
+    }
 
-    return measureSync(
+    let claimed = false;
+    const result = measureSync(
       "ownership.cancel",
       { actorType: "user", correlationId },
       () => {
+        if (params.idempotencyKey) {
+          const begun = this.idempotencyStore.begin<OwnershipTransferProposal>({
+            key: params.idempotencyKey,
+            operation: "ownership.cancel",
+            request: { transferId: params.transferId },
+            correlationId
+          });
+          if (!begun.ok) return begun;
+          if (begun.value.replay && begun.value.record.response) {
+            return ok(begun.value.record.response);
+          }
+          claimed = true;
+        }
+
         const raw = this.proposalsById.get(params.transferId);
         if (!raw) {
           return err("transfer_not_found");
@@ -469,9 +497,14 @@ export class OwnershipTransferStore {
           reason: params.reason
         });
 
+        if (params.idempotencyKey) {
+          this.idempotencyStore.complete(params.idempotencyKey, cancelledProposal);
+        }
+
         return ok(cancelledProposal);
       }
     );
+    return this.releaseClaimOnError(claimed ? params.idempotencyKey : undefined, result);
   }
 
   /**
@@ -481,11 +514,29 @@ export class OwnershipTransferStore {
   public reject(params: RejectOwnershipTransferParams): OwnershipResult<OwnershipTransferProposal> {
     const correlationId = params.correlationId ?? newCorrelationId();
     const nowMs = this.resolveNowMs(params.now);
+    if (!Number.isFinite(nowMs)) {
+      return err("invalid_expiry_window");
+    }
 
-    return measureSync(
+    let claimed = false;
+    const result = measureSync(
       "ownership.reject",
       { actorType: "user", correlationId },
       () => {
+        if (params.idempotencyKey) {
+          const begun = this.idempotencyStore.begin<OwnershipTransferProposal>({
+            key: params.idempotencyKey,
+            operation: "ownership.reject",
+            request: { transferId: params.transferId },
+            correlationId
+          });
+          if (!begun.ok) return begun;
+          if (begun.value.replay && begun.value.record.response) {
+            return ok(begun.value.record.response);
+          }
+          claimed = true;
+        }
+
         const raw = this.proposalsById.get(params.transferId);
         if (!raw) {
           return err("transfer_not_found");
@@ -539,9 +590,133 @@ export class OwnershipTransferStore {
           reason: params.reason
         });
 
+        if (params.idempotencyKey) {
+          this.idempotencyStore.complete(params.idempotencyKey, rejectedProposal);
+        }
+
         return ok(rejectedProposal);
       }
     );
+    return this.releaseClaimOnError(claimed ? params.idempotencyKey : undefined, result);
+  }
+
+  /**
+   * Extends the expiry deadline of a pending ownership transfer proposal.
+   * Upholds authorization: caller must be current owner or maintainer.
+   */
+  public extendExpiry(params: ExtendOwnershipTransferExpiryParams): OwnershipResult<OwnershipTransferProposal> {
+    const correlationId = params.correlationId ?? newCorrelationId();
+    const nowMs = this.resolveNowMs(params.now);
+    if (!Number.isFinite(nowMs)) {
+      return err("invalid_expiry_window");
+    }
+
+    let claimed = false;
+    const result = measureSync(
+      "ownership.extend_expiry",
+      { actorType: "user", correlationId },
+      () => {
+        if (params.idempotencyKey) {
+          const begun = this.idempotencyStore.begin<OwnershipTransferProposal>({
+            key: params.idempotencyKey,
+            operation: "ownership.extend_expiry",
+            request: { transferId: params.transferId, expiresInMs: params.expiresInMs },
+            correlationId
+          });
+          if (!begun.ok) return begun;
+          if (begun.value.replay && begun.value.record.response) {
+            return ok(begun.value.record.response);
+          }
+          claimed = true;
+        }
+
+        if (!Number.isFinite(params.expiresInMs) || params.expiresInMs < MIN_EXPIRY_MS || params.expiresInMs > MAX_EXPIRY_MS) {
+          return err("invalid_expiry_window");
+        }
+
+        const raw = this.proposalsById.get(params.transferId);
+        if (!raw) {
+          return err("transfer_not_found");
+        }
+
+        const proposal = this.checkExpiration(raw, nowMs);
+
+        if (proposal.status === "accepted" || proposal.status === "cancelled" || proposal.status === "rejected") {
+          return err("transfer_already_settled");
+        }
+        if (proposal.status === "expired") {
+          return err("transfer_expired");
+        }
+
+        const actorNorm = normalizePrincipal(params.actor.id);
+        const curOwnerNorm = normalizePrincipal(proposal.currentOwner);
+        if (actorNorm !== curOwnerNorm && params.actor.kind !== "maintainer") {
+          return err("unauthorized_not_owner");
+        }
+
+        const newExpiresAtIso = new Date(nowMs + params.expiresInMs).toISOString();
+        const extendedProposal: OwnershipTransferProposal = {
+          ...proposal,
+          expiresAt: newExpiresAtIso,
+          metadata: {
+            ...proposal.metadata,
+            previousExpiresAt: proposal.expiresAt,
+            extensionReason: params.reason
+          }
+        };
+
+        this.proposalsById.set(proposal.id, extendedProposal);
+
+        this.appendAuditEvent({
+          transferId: proposal.id,
+          resourceType: proposal.resourceType,
+          resourceId: proposal.resourceId,
+          action: "extended",
+          fromOwner: proposal.currentOwner,
+          toOwner: proposal.proposedOwner,
+          actor: params.actor,
+          timestamp: new Date(nowMs).toISOString(),
+          correlationId,
+          idempotencyKey: params.idempotencyKey,
+          reason: params.reason,
+          metadata: { previousExpiresAt: proposal.expiresAt, newExpiresAt: newExpiresAtIso }
+        });
+
+        if (params.idempotencyKey) {
+          this.idempotencyStore.complete(params.idempotencyKey, extendedProposal);
+        }
+
+        return ok(extendedProposal);
+      }
+    );
+    return this.releaseClaimOnError(claimed ? params.idempotencyKey : undefined, result);
+  }
+
+  /**
+   * Non-mutating snapshot of a proposal's expiry status and remaining TTL.
+   */
+  public getTransferExpirySnapshot(
+    transferId: string,
+    now?: number | Date
+  ): OwnershipResult<OwnershipExpirySnapshot> {
+    const raw = this.proposalsById.get(transferId);
+    if (!raw) {
+      return err("transfer_not_found");
+    }
+    const nowMs = this.resolveNowMs(now);
+    if (!Number.isFinite(nowMs)) {
+      return err("invalid_expiry_window");
+    }
+    const deadlineMs = new Date(raw.expiresAt).getTime();
+    const isExpired = raw.status === "expired" || (raw.status === "pending" && nowMs >= deadlineMs);
+    const status = raw.status === "pending" && isExpired ? "expired" : raw.status;
+    return ok({
+      transferId: raw.id,
+      status,
+      expiresAt: raw.expiresAt,
+      remainingMs: status === "pending" ? Math.max(0, deadlineMs - nowMs) : 0,
+      isExpired
+    });
   }
 
   /**
@@ -646,6 +821,59 @@ export class OwnershipTransferStore {
     }
 
     return expiredCount;
+  }
+
+  /**
+   * Authorized expiry sweep for operator or service callers.
+   * Only maintainer or service actors may sweep all pending transfers.
+   */
+  public sweepExpiredAuthorized(params: AuthorizedSweepParams): OwnershipResult<AuthorizedSweepResult> {
+    if (params.actor.kind !== "maintainer" && params.actor.kind !== "service") {
+      return err("unauthorized_sweep");
+    }
+    const nowMs = this.resolveNowMs(params.now);
+    if (!Number.isFinite(nowMs)) {
+      return err("invalid_expiry_window");
+    }
+    const correlationId = params.correlationId ?? newCorrelationId();
+    const expiredIds: string[] = [];
+    const sweptAt = new Date(nowMs).toISOString();
+
+    for (const [id, proposal] of this.proposalsById.entries()) {
+      if (proposal.status === "pending" && nowMs >= new Date(proposal.expiresAt).getTime()) {
+        const expired: OwnershipTransferProposal = {
+          ...proposal,
+          status: "expired",
+          settledAt: sweptAt
+        };
+        this.proposalsById.set(id, expired);
+        const resKey = this.resourceKey(expired.resourceType, expired.resourceId);
+        if (this.activeByResource.get(resKey) === id) {
+          this.activeByResource.delete(resKey);
+        }
+
+        this.appendAuditEvent({
+          transferId: proposal.id,
+          resourceType: proposal.resourceType,
+          resourceId: proposal.resourceId,
+          action: "swept",
+          fromOwner: proposal.currentOwner,
+          toOwner: proposal.proposedOwner,
+          actor: params.actor,
+          timestamp: sweptAt,
+          correlationId,
+          reason: "authorized_batch_sweep_deadline_elapsed"
+        });
+
+        expiredIds.push(id);
+      }
+    }
+
+    return ok({
+      expiredCount: expiredIds.length,
+      expiredIds,
+      sweptAt
+    });
   }
 
   /**
