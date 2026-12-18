@@ -7,6 +7,7 @@
 
 import path from "node:path";
 import {
+  checkContributorSetup,
   checkDependencies,
   checkEnvironmentVariables,
   checkFeatureBoundaries,
@@ -60,9 +61,10 @@ export async function runContributorDiagnostics(
       : new Date().toISOString();
   const maxAttempts = options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
   const retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
+  const execOpts = { maxAttempts, retryDelayMs, fsAdapter: options.fsAdapter };
 
   // Run all diagnostic checks concurrently with isolated error boundaries
-  const checks: DiagnosticCheckResult[] = await Promise.all([
+  const checkTasks: Promise<DiagnosticCheckResult>[] = [
     runWithRetry(checkNodeRuntime, maxAttempts, retryDelayMs).catch((err) => ({
       id: "node-version",
       category: "node_runtime" as const,
@@ -77,28 +79,42 @@ export async function runContributorDiagnostics(
       status: "fail" as const,
       message: `Check threw unexpected error: ${err instanceof Error ? err.message : String(err)}`
     })),
-    runWithRetry(() => checkDependencies(projectRoot), maxAttempts, retryDelayMs).catch((err) => ({
+    runWithRetry(() => checkDependencies(projectRoot, execOpts), maxAttempts, retryDelayMs).catch((err) => ({
       id: "dependencies-tree",
       category: "dependencies" as const,
       name: "Dependencies & Node Modules",
       status: "fail" as const,
       message: `Check threw unexpected error: ${err instanceof Error ? err.message : String(err)}`
     })),
-    runWithRetry(() => checkRegistrySync(projectRoot), maxAttempts, retryDelayMs).catch((err) => ({
+    runWithRetry(() => checkRegistrySync(projectRoot, execOpts), maxAttempts, retryDelayMs).catch((err) => ({
       id: "registry-sync",
       category: "registry" as const,
       name: "Feature Registry Synchronization",
       status: "fail" as const,
       message: `Check threw unexpected error: ${err instanceof Error ? err.message : String(err)}`
     })),
-    runWithRetry(() => checkFeatureBoundaries(projectRoot), maxAttempts, retryDelayMs).catch((err) => ({
+    runWithRetry(() => checkFeatureBoundaries(projectRoot, execOpts), maxAttempts, retryDelayMs).catch((err) => ({
       id: "feature-boundaries",
       category: "boundaries" as const,
       name: "Feature Boundary Isolation",
       status: "warn" as const,
       message: `Check threw unexpected error: ${err instanceof Error ? err.message : String(err)}`
     }))
-  ]);
+  ];
+
+  if (options.includeSetupChecks) {
+    checkTasks.push(
+      runWithRetry(() => checkContributorSetup(projectRoot, execOpts), maxAttempts, retryDelayMs).catch((err) => ({
+        id: "contributor-setup",
+        category: "setup" as const,
+        name: "Contributor Workspace Setup",
+        status: "fail" as const,
+        message: `Check threw unexpected error: ${err instanceof Error ? err.message : String(err)}`
+      }))
+    );
+  }
+
+  const checks: DiagnosticCheckResult[] = await Promise.all(checkTasks);
 
   let passed = 0;
   let warnings = 0;
@@ -145,6 +161,14 @@ export function formatDiagnosticsReport(report: ContributorDiagnosticsReport): s
   lines.push("       UTIX CONTRIBUTOR DIAGNOSTICS REPORT       ");
   lines.push("=================================================");
   lines.push(`Evaluated at: ${report.evaluatedAt}`);
+
+  if (report.authorization && !report.authorization.allowed) {
+    lines.push("Status: UNAUTHORIZED");
+    lines.push(`Authorization: Refused (${report.authorization.reason})`);
+    lines.push("=================================================");
+    return lines.join("\n");
+  }
+
   lines.push(`Status: ${report.overallStatus.toUpperCase()}`);
   lines.push(
     `Summary: ${report.summary.passed}/${report.summary.total} passed, ` +
