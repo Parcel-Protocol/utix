@@ -49,6 +49,8 @@ export interface ConflictReport<T> {
 export interface DocumentStore<T extends Record<string, unknown>> {
   get(id: string): VersionedDocument<T> | undefined;
   save(doc: VersionedDocument<T>): void;
+  /** Atomically saves only when the stored version is still `expectedVersion`. */
+  compareAndSwap?(id: string, expectedVersion: number, doc: VersionedDocument<T>): boolean;
 }
 
 /**
@@ -72,7 +74,7 @@ export function analyzeConflict<T extends Record<string, unknown>>(
     const baseVal = base?.data[key];
 
     // If current differs from base and patch also differs from base to something else
-    if (baseVal !== undefined) {
+    if (base && Object.prototype.hasOwnProperty.call(base.data, key)) {
       const curChanged = JSON.stringify(curVal) !== JSON.stringify(baseVal);
       const patchChanged = JSON.stringify(patchVal) !== JSON.stringify(baseVal);
 
@@ -203,8 +205,19 @@ export async function applyConcurrentEditWithRetry<T extends Record<string, unkn
     const resolved = resolveConcurrentEdit(latest, baseSnapshot, patch, strategy);
 
     if (resolved.ok) {
-      store.save(resolved.value);
-      return resolved;
+      const committed = store.compareAndSwap
+        ? store.compareAndSwap(docId, latest.version, resolved.value)
+        : (() => {
+            store.save(resolved.value);
+            return true;
+          })();
+      if (committed) {
+        return resolved;
+      }
+      // Another writer won between the read and commit. Rebase against it.
+      attempts++;
+      if (attempts > maxRetries) return err("max_retries_exceeded");
+      continue;
     }
 
     attempts++;

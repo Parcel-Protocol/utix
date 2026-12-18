@@ -33,4 +33,17 @@ describe("maintainer dead-letter inspection and safe recovery", () => {
     expect(worker.getById(job.id)?.status).toBe("dead_lettered");
     expect(worker.getById(first.value.replacement)?.recoveredFrom).toBe(job.id);
   });
+
+  it("does not allow a completed job to be retried as a dead letter", () => {
+    const worker = createWorkerFramework();
+    worker.register("success", () => undefined);
+    const job = worker.enqueue({ operation: "success", params: {} });
+    worker.drainDueJobs();
+
+    expect(worker.getById(job.id)?.status).toBe("succeeded");
+    expect(retryDeadLetter(worker, { role: "maintainer" }, job.id, { confirm: job.id })).toMatchObject({
+      ok: false,
+      code: "not_dead_lettered"
+    });
+  });
 });

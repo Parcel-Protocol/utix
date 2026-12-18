@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { correlationFromRequest, withRequestCorrelation } from "../request-correlation";
+import { CORRELATION_HEADER, correlationFromRequest, withRequestCorrelation } from "../request-correlation";
 import { createWorkerFramework } from "@/core/workers/queue";
 import { createCaptureSink, setTelemetrySink } from "../telemetry";
 
@@ -49,5 +49,12 @@ describe("request correlation", () => {
     } finally {
       setTelemetrySink(before);
     }
+  });
+
+  it("generates and returns a correlation ID when the caller omits one", async () => {
+    const request = new Request("https://example.test");
+    const response = await withRequestCorrelation(request, "api.ok", () => Response.json({ ok: true }));
+    const correlationId = response.headers.get(CORRELATION_HEADER);
+    expect(correlationId).toMatch(/^[a-f0-9-]{16,}$/);
   });
 });

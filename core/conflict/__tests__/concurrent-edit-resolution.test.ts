@@ -83,6 +83,14 @@ describe("conflict resolution for concurrent edits (#433)", () => {
   });
 
   describe("failure & conflict detection path", () => {
+    it("treats an explicitly undefined base field as unchanged", () => {
+      type OptionalDoc = { note?: string; title: string };
+      const base: VersionedDocument<OptionalDoc> = { id: "optional", version: 1, updatedAt: "now", updatedBy: "a", data: { title: "same", note: undefined } };
+      const current: VersionedDocument<OptionalDoc> = { ...base, version: 2, data: { ...base.data, title: "changed" } };
+      const result = analyzeConflict(current, base, { baseVersion: 1, editorId: "b", changes: { note: "added" } });
+      expect(result.hasConflict).toBe(false);
+    });
+
     it("detects conflict and rejects when concurrent edits modify the same field", () => {
       const currentDoc: VersionedDocument<SampleDocument> = {
         id: "doc-1",
