@@ -42,10 +42,10 @@ export function scanForSensitiveLeaks(
   const violations: string[] = [];
 
   if (typeof data === "string") {
-    if (STELLAR_SECRET_PATTERN.test(data) && !data.includes("[REDACTED]")) {
+    if (STELLAR_SECRET_PATTERN.test(data)) {
       violations.push(`Unredacted Stellar secret seed found at ${path || "root"}`);
     }
-    if (BEARER_TOKEN_PATTERN.test(data) && !data.includes("[REDACTED]")) {
+    if (BEARER_TOKEN_PATTERN.test(data)) {
       violations.push(`Unredacted Bearer token found at ${path || "root"}`);
     }
     return violations;

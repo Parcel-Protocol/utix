@@ -209,6 +209,9 @@ export async function processBoundedBatch<TItem, TResult = unknown, TContext = u
       let totalItems = 0;
       let halted = false;
       let failureReason: string | undefined;
+      // Counts as of the last committed chunk. A halted chunk is replayed on
+      // resume, so its counts must not be persisted.
+      let committed = { processedCount, succeededCount, failedCount, skippedCount };
 
       const isReader = typeof source === "function";
 
@@ -267,6 +270,7 @@ export async function processBoundedBatch<TItem, TResult = unknown, TContext = u
           const lastItem = chunk[chunk.length - 1];
           lastProcessedId = (lastItem as any)?.id ? String((lastItem as any).id) : `item-${i + chunk.length - 1}`;
           lastCommittedId = lastProcessedId;
+          committed = { processedCount, succeededCount, failedCount, skippedCount };
           revision++;
 
           const checkpoint: BatchCheckpoint = {
@@ -338,6 +342,7 @@ export async function processBoundedBatch<TItem, TResult = unknown, TContext = u
           lastProcessedId = (lastItem as any)?.id ? String((lastItem as any).id) : `item-${processedCount}`;
           lastCommittedId = lastProcessedId;
           lastCommittedCursor = cursor;
+          committed = { processedCount, succeededCount, failedCount, skippedCount };
           revision++;
 
           const checkpoint: BatchCheckpoint = {
@@ -369,10 +374,7 @@ export async function processBoundedBatch<TItem, TResult = unknown, TContext = u
         batchJobId: jobId,
         lastProcessedId,
         cursor,
-        processedCount,
-        succeededCount,
-        failedCount,
-        skippedCount,
+        ...(halted ? committed : { processedCount, succeededCount, failedCount, skippedCount }),
         status: finalStatus,
         updatedAt: conf.now(),
         revision: revision + 1

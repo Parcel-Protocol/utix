@@ -12,6 +12,8 @@
 
 import type { AuthContext } from "@/core/auth/middleware";
 import { hasPermission, type Permission } from "@/core/auth/types";
+import { sha256Hex } from "@/core/ledger/sha256";
+import { decodeCursor, paginateByCursor } from "@/core/pagination/cursor";
 import { err, ok, type Result } from "@/core/result/result";
 import { PolicySimulator } from "./simulation.ts";
 import type {
@@ -30,16 +32,25 @@ export const BROAD_IMPACT_RATIO = 0.3;
 
 const SCOPES = ["accounts", "transactions", "soroban", "quota", "network", "global"];
 const RECORD_TYPES = ["account", "transaction", "job", "quota", "contract"];
-const NON_NEGATIVE_PARAMETERS = ["maxBaseFeeStroops", "minMasterWeight", "maxAccountSubentries"];
+const NON_NEGATIVE_PARAMETERS = [
+  "maxBaseFeeStroops",
+  "minMasterWeight",
+  "maxAccountSubentries",
+  "rateLimitPerMinute",
+  "maxJobRetries",
+  "maxJobRuntimeMs"
+];
 const SEVERITY_RANK: Record<PolicyImpactSeverity, number> = { low: 0, medium: 1, high: 2, critical: 3 };
 
 export type PolicySimulationErrorCode = "permission_denied" | "invalid_policy" | "invalid_records";
+export type PolicyPreviewPageErrorCode = PolicySimulationErrorCode | "invalid_pagination" | "invalid_cursor";
 
 export type PolicyOutcome = "no_impact" | "limited_impact" | "broad_impact";
 
 export interface RecordImpactDiff {
   readonly field: string;
   readonly before: unknown;
+  readonly after?: unknown;
   readonly expectedImpact: string;
   readonly severity: PolicyImpactSeverity;
 }
@@ -134,6 +145,10 @@ function policyIssues(policy: unknown): string[] {
       if (ops !== undefined && (!Array.isArray(ops) || !ops.every(isNonEmptyString))) {
         issues.push("parameters.disallowedOperations must be an array of non-empty strings");
       }
+      const jobKinds = policy.parameters.disallowedJobKinds;
+      if (jobKinds !== undefined && (!Array.isArray(jobKinds) || !jobKinds.every(isNonEmptyString))) {
+        issues.push("parameters.disallowedJobKinds must be an array of non-empty strings");
+      }
     }
   }
   return issues;
@@ -209,22 +224,26 @@ function buildExamples(
     const diffs = existing ? [...existing.diffs] : [];
 
     if (options?.includeDiffs) {
-      let beforeValue: unknown = undefined;
-      let fieldName = "attributes";
-      if (record?.attributes) {
-        if ("feeStroops" in record.attributes && effect.description.toLowerCase().includes("fee")) {
-          fieldName = "feeStroops";
-          beforeValue = record.attributes.feeStroops;
-        } else if ("operations" in record.attributes && effect.description.toLowerCase().includes("operation")) {
-          fieldName = "operations";
-          beforeValue = record.attributes.operations;
-        } else {
-          beforeValue = record.attributes;
-        }
+      const ruleFieldMap: Record<string, string> = {
+        max_base_fee: "feeStroops",
+        disallowed_operations: "operations",
+        min_master_weight: "masterWeight",
+        max_subentries: "subentryCount",
+        soroban_simulation_required: "simulationPassed",
+        quota_rate_limit: "requestsPerMinute",
+        max_job_retries: "retries",
+        max_job_runtime_ms: "runtimeMs",
+        disallowed_job_kinds: "kind"
+      };
+      const fieldName = ruleFieldMap[effect.ruleId] ?? "attributes";
+      let beforeValue: unknown = effect.beforeValue;
+      if (beforeValue === undefined && record?.attributes) {
+        beforeValue = fieldName in record.attributes ? record.attributes[fieldName] : record.attributes;
       }
       diffs.push({
         field: fieldName,
         before: beforeValue,
+        ...(effect.afterValue !== undefined ? { after: effect.afterValue } : {}),
         expectedImpact: effect.description,
         severity: effect.severity
       });
@@ -347,4 +366,220 @@ export function previewPolicyWithRecordDiffs(
   request: MaintainerSimulationRequest
 ): Result<MaintainerSimulationResult, PolicySimulationErrorCode, readonly string[]> {
   return runPolicySimulation(auth, { ...request, includeDiffs: true });
+}
+
+export interface PolicyPreviewPageRequest extends MaintainerSimulationRequest {
+  readonly cursor?: string;
+  readonly pageSize?: number;
+  readonly strictMode?: boolean;
+}
+
+export interface PolicyPreviewPageResult {
+  readonly simulationId: string;
+  readonly snapshotDigest: string;
+  readonly outcome: PolicyOutcome;
+  readonly summary: string;
+  readonly items: readonly AffectedRecordExample[];
+  readonly totalAffected: number;
+  readonly nextCursor: string | null;
+  readonly hasMore: boolean;
+  readonly previewSummary: PreviewSummary;
+  readonly unmatchedRecordIds: readonly string[];
+}
+
+export interface PolicyDeltaComparisonRequest {
+  readonly currentPolicy: PolicyDefinition;
+  readonly proposedPolicy: PolicyDefinition;
+  readonly records: readonly SimulationTargetRecord[];
+  readonly recordIds?: readonly string[];
+  readonly now?: Date | number;
+  readonly strictMode?: boolean;
+}
+
+export interface PolicyDeltaComparisonResult {
+  readonly snapshotDigest: string;
+  readonly baselineSimulationId: string;
+  readonly proposedSimulationId: string;
+  readonly baselineRisk: PolicyImpactSeverity;
+  readonly proposedRisk: PolicyImpactSeverity;
+  readonly riskEscalated: boolean;
+  readonly newlyAffectedIds: readonly string[];
+  readonly resolvedIds: readonly string[];
+  readonly unchangedAffectedIds: readonly string[];
+  readonly newlyAffectedExamples: readonly AffectedRecordExample[];
+  readonly rollbackConstraints: PolicySimulationReport["rollbackConstraints"];
+  readonly recommendedAction: PolicySimulationReport["executionPlan"]["recommendedAction"];
+}
+
+function canonicalizeValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeValue);
+  if (isObject(value)) {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value).sort()) {
+      out[key] = canonicalizeValue(value[key]);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Computes a deterministic SHA-256 digest of a snapshot of target records,
+ * independent of input array ordering, so retries and apply gates can detect drift.
+ */
+export function computeSimulationSnapshotDigest(records: readonly SimulationTargetRecord[]): string {
+  const canonical = [...records]
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    .map((r) => ({ id: r.id, type: r.type, attributes: canonicalizeValue(r.attributes) }));
+  return sha256Hex(JSON.stringify(canonical));
+}
+
+/**
+ * Verifies that the current target record snapshot matches the previously previewed digest.
+ */
+export function verifySimulationSnapshotDigest(
+  records: readonly SimulationTargetRecord[],
+  expectedDigest: string
+): boolean {
+  return computeSimulationSnapshotDigest(records) === expectedDigest;
+}
+
+/**
+ * Cursor-paginated affected-record preview for large datasets.
+ * Validates permission, policy, records, pageSize (1..100), and cursor before evaluation.
+ */
+export function previewPolicyAffectedRecordsPage(
+  auth: AuthContext,
+  request: PolicyPreviewPageRequest
+): Result<PolicyPreviewPageResult, PolicyPreviewPageErrorCode, readonly string[]> {
+  if (!hasPermission(auth.role, POLICY_SIMULATION_PERMISSION)) return err("permission_denied");
+
+  if (
+    request.pageSize !== undefined &&
+    (!Number.isInteger(request.pageSize) || request.pageSize < 1 || request.pageSize > 100)
+  ) {
+    return err("invalid_pagination", ["pageSize must be an integer between 1 and 100"]);
+  }
+  if (request.cursor !== undefined && decodeCursor(request.cursor) === null) {
+    return err("invalid_cursor", ["malformed preview pagination cursor"]);
+  }
+
+  const policyProblems = policyIssues(request.policy);
+  if (policyProblems.length > 0) return err("invalid_policy", policyProblems);
+  const recordProblems = recordIssues(request.records);
+  if (recordProblems.length > 0) return err("invalid_records", recordProblems);
+  const selectionProblems = requestIssues(request);
+  if (selectionProblems.length > 0) return err("invalid_records", selectionProblems);
+
+  const wanted = request.recordIds ? new Set(request.recordIds) : undefined;
+  const selected = wanted ? request.records.filter((record) => wanted.has(record.id)) : request.records;
+  const unmatchedRecordIds = wanted
+    ? [...wanted].filter((id) => !request.records.some((record) => record.id === id))
+    : [];
+
+  const report = PolicySimulator.simulate(request.policy, selected, {
+    now: request.now,
+    strictMode: request.strictMode
+  });
+  const ratio = report.totalEvaluated > 0 ? report.totalAffected / report.totalEvaluated : 0;
+  const outcome: PolicyOutcome =
+    report.totalAffected === 0 ? "no_impact" : ratio > BROAD_IMPACT_RATIO ? "broad_impact" : "limited_impact";
+
+  const recordsMap = new Map<string, SimulationTargetRecord>();
+  for (const record of selected) recordsMap.set(record.id, record);
+
+  const { examples: all, previewSummary } = buildExamples(report, recordsMap, {
+    filter: request.filter,
+    includeDiffs: request.includeDiffs ?? true
+  });
+
+  const page = paginateByCursor(all, {
+    pageSize: request.pageSize ?? DEFAULT_MAX_EXAMPLES,
+    getKey: (item) => item.id,
+    cursor: request.cursor
+  });
+
+  return ok({
+    simulationId: report.simulationId,
+    snapshotDigest: computeSimulationSnapshotDigest(selected),
+    outcome,
+    summary:
+      `Policy "${request.policy.name}" v${request.policy.version} affects ${report.totalAffected} of ` +
+      `${report.totalEvaluated} evaluated record(s) (${outcome.replace("_", " ")}); ` +
+      `risk ${report.overallRiskLevel}, recommended action: ${report.executionPlan.recommendedAction}.`,
+    items: page.items,
+    totalAffected: all.length,
+    nextCursor: page.nextCursor,
+    hasMore: page.hasMore,
+    previewSummary,
+    unmatchedRecordIds
+  });
+}
+
+/**
+ * Compares a proposed policy against the current baseline policy on the same read-only snapshot,
+ * identifying newly affected records, resolved records, and rollback constraints.
+ */
+export function comparePolicyChange(
+  auth: AuthContext,
+  request: PolicyDeltaComparisonRequest
+): Result<PolicyDeltaComparisonResult, PolicySimulationErrorCode, readonly string[]> {
+  if (!hasPermission(auth.role, POLICY_SIMULATION_PERMISSION)) return err("permission_denied");
+
+  const currentProblems = policyIssues(request.currentPolicy);
+  if (currentProblems.length > 0) {
+    return err("invalid_policy", currentProblems.map((p) => `currentPolicy: ${p}`));
+  }
+  const proposedProblems = policyIssues(request.proposedPolicy);
+  if (proposedProblems.length > 0) {
+    return err("invalid_policy", proposedProblems.map((p) => `proposedPolicy: ${p}`));
+  }
+  const recordProblems = recordIssues(request.records);
+  if (recordProblems.length > 0) return err("invalid_records", recordProblems);
+  const selectionProblems = requestIssues({
+    policy: request.proposedPolicy,
+    records: request.records,
+    recordIds: request.recordIds,
+    now: request.now
+  });
+  if (selectionProblems.length > 0) return err("invalid_records", selectionProblems);
+
+  const wanted = request.recordIds ? new Set(request.recordIds) : undefined;
+  const selected = wanted ? request.records.filter((record) => wanted.has(record.id)) : request.records;
+
+  const baselineReport = PolicySimulator.simulate(request.currentPolicy, selected, {
+    now: request.now,
+    strictMode: request.strictMode
+  });
+  const proposedReport = PolicySimulator.simulate(request.proposedPolicy, selected, {
+    now: request.now,
+    strictMode: request.strictMode
+  });
+
+  const recordsMap = new Map<string, SimulationTargetRecord>();
+  for (const record of selected) recordsMap.set(record.id, record);
+
+  const baselineAffected = new Set(baselineReport.sideEffects.map((s) => s.targetId));
+  const { examples: proposedExamples } = buildExamples(proposedReport, recordsMap, { includeDiffs: true });
+  const proposedAffected = new Set(proposedExamples.map((e) => e.id));
+
+  const newlyAffectedExamples = proposedExamples.filter((ex) => !baselineAffected.has(ex.id));
+  const newlyAffectedIds = newlyAffectedExamples.map((ex) => ex.id);
+  const unchangedAffectedIds = proposedExamples.filter((ex) => baselineAffected.has(ex.id)).map((ex) => ex.id);
+  const resolvedIds = [...baselineAffected].filter((id) => !proposedAffected.has(id)).sort();
+
+  return ok({
+    snapshotDigest: computeSimulationSnapshotDigest(selected),
+    baselineSimulationId: baselineReport.simulationId,
+    proposedSimulationId: proposedReport.simulationId,
+    baselineRisk: baselineReport.overallRiskLevel,
+    proposedRisk: proposedReport.overallRiskLevel,
+    riskEscalated: SEVERITY_RANK[proposedReport.overallRiskLevel] > SEVERITY_RANK[baselineReport.overallRiskLevel],
+    newlyAffectedIds,
+    resolvedIds,
+    unchangedAffectedIds,
+    newlyAffectedExamples,
+    rollbackConstraints: proposedReport.rollbackConstraints,
+    recommendedAction: proposedReport.executionPlan.recommendedAction
+  });
 }

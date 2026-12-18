@@ -94,7 +94,18 @@ export {
   generateRareFailureFixture,
   generateRareFailureCorpus,
   installRareFailureFixture,
+  generateAdvancedRareFailureFixture,
+  generateAdvancedRareFailureCorpus,
+  installRareFailureCorpus,
+  exportRareFailureFixture,
+  importRareFailureFixture,
+  replayRareFailureFixture,
   type RareFailureFixture,
   type RareFailureKind,
-  type RareFailureOptions
+  type RareFailureOptions,
+  type AdvancedRareFailureFixture,
+  type AdvancedRareFailureKind,
+  type RareFailureCodecError,
+  type RareFailureFixtureEnvelope,
+  type RareFailureReplayReport
 } from "@/core/testing/rare-failure-fixtures";

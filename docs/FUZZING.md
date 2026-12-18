@@ -84,3 +84,14 @@ Each fix only changes inputs that used to throw, return a non-finite number or
 bypass a guard. Every valid input keeps its exact output, so no migration is
 needed. To roll back, revert the individual guard. The property suite then
 fails with the counterexample that shows what was lost.
+
+## Malformed Boundary Suite (#453, #513)
+
+`core/__tests__/fuzz-malformed-boundary.test.ts` extends the generated-input suite above to boundary and malformed inputs:
+
+- `horizonToProblemDetails`, `rpcToProblemDetails`, `problemDetailsFromCode` and `isProblemRetryable` with arbitrary input. Every call returns a declared `ProblemDetails` shape and never throws.
+- `PermissionDiffEngine.generateDiffReport` with boundary role and permission inputs. Every call returns `ok` or a declared error code.
+- `verifyReleaseRollback` with adversarial dataset shapes. Every call returns a report with a boolean `passed`.
+- Amount parsing at the int64 limits, including empty, grouped, signed, exponent and over-precision strings. Each returns a valid value or a declared `AmountParseError`.
+
+Reproduce a failing run with `FUZZ_SEED=<seed> npm test -- core/__tests__/fuzz-malformed-boundary`.
