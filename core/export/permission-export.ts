@@ -25,6 +25,7 @@
  *   - a `user` actor only passes `minScope: "own"` fields.
  */
 
+import { canonicalize } from "@/core/idempotency/idempotency";
 import { sha256Hex } from "@/core/ledger/sha256";
 import { err, ok, type Result } from "@/core/result/result";
 import { MAX_REDACT_DEPTH, redact } from "@/core/telemetry/telemetry";
@@ -38,6 +39,41 @@ import {
 } from "./exporter";
 
 export const MASK_PLACEHOLDER = "[REDACTED]";
+
+/**
+ * WeakMap-backed O(1) lookup indexes keyed by array identity so `FieldPolicy`
+ * stays a plain JSON-serializable object while batch exports run in O(M + N*F)
+ * instead of O(N*F*(M+P)).
+ */
+const ruleIndexCache = new WeakMap<
+  readonly FieldAuthorizationRule[],
+  ReadonlyMap<string, FieldAuthorizationRule>
+>();
+const permissionSetCache = new WeakMap<readonly string[], ReadonlySet<string>>();
+
+function getRuleIndex(
+  rules: readonly FieldAuthorizationRule[]
+): ReadonlyMap<string, FieldAuthorizationRule> {
+  let index = ruleIndexCache.get(rules);
+  if (!index) {
+    const map = new Map<string, FieldAuthorizationRule>();
+    for (const rule of rules) {
+      map.set(rule.field, rule);
+    }
+    ruleIndexCache.set(rules, map);
+    index = map;
+  }
+  return index;
+}
+
+function getPermissionSet(permissions: readonly string[]): ReadonlySet<string> {
+  let set = permissionSetCache.get(permissions);
+  if (!set) {
+    set = new Set(permissions);
+    permissionSetCache.set(permissions, set);
+  }
+  return set;
+}
 
 export interface FieldPolicy {
   readonly scope: ExportScope;
@@ -95,36 +131,34 @@ export function buildFieldPolicy(
 }
 
 /**
- * Decide whether one field passes the policy.
+ * Decide whether one field passes the policy in O(1) amortized time.
  * Returns `"allow"` when no rule applies (default is to pass).
  */
 export function decideField(
   field: string,
   policy: FieldPolicy
 ): FieldDecision {
-  const rule = policy.rules.find((r) => r.field === field);
+  const rule = getRuleIndex(policy.rules).get(field);
   if (!rule) return { field, action: "allow", reason: "no rule" };
 
-  const effectiveScope = actorScope({ kind: policy.actorKind, permissions: [...policy.actorPermissions] } as ExportActor);
+  const effectiveScope =
+    policy.actorKind === "maintainer" || policy.actorKind === "service" ? "maintainer" : "own";
+  const permSet = rule.requiredPermissions?.length ? getPermissionSet(policy.actorPermissions) : null;
 
   // Scope check
   if (rule.minScope === "maintainer" && effectiveScope !== "maintainer") {
     // Check permission override
-    if (rule.requiredPermissions?.length) {
-      const hasAll = rule.requiredPermissions.every((p) => policy.actorPermissions.includes(p));
-      if (hasAll) return { field, action: "allow", reason: "permission override" };
+    if (permSet && rule.requiredPermissions!.every((p) => permSet.has(p))) {
+      return { field, action: "allow", reason: "permission override" };
     }
     const action: FieldAction = rule.onDenied ?? "omit";
     return { field, action, reason: `scope ${effectiveScope} < maintainer` };
   }
 
   // Permission check
-  if (rule.requiredPermissions?.length) {
-    const hasAll = rule.requiredPermissions.every((p) => policy.actorPermissions.includes(p));
-    if (!hasAll) {
-      const action: FieldAction = rule.onDenied ?? "omit";
-      return { field, action, reason: "missing required permission" };
-    }
+  if (permSet && !rule.requiredPermissions!.every((p) => permSet.has(p))) {
+    const action: FieldAction = rule.onDenied ?? "omit";
+    return { field, action, reason: "missing required permission" };
   }
 
   return { field, action: "allow", reason: "policy passed" };
@@ -204,13 +238,94 @@ export function redactRecords(
 }
 
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+/**
+ * SEP-23 Ed25519 secret seed: 'S' prefix + 55 Base32 characters (56 chars total),
+ * bounded so an 'S' inside a 69-char M.../W... muxed address or P... signed payload
+ * is never misidentified as a secret seed.
+ */
+const STELLAR_SECRET_SEED_PATTERN = /(?<![A-Za-z0-9])S[A-Z2-7]{55}(?![A-Za-z0-9])/g;
+/** Bearer tokens / authorization headers. */
+const BEARER_TOKEN_PATTERN = /Bearer\s+[A-Za-z0-9._~+/-]+/gi;
+/** Unruled credential-like field names (excluding explicit public keys and Horizon paging_token). */
+const SENSITIVE_CREDENTIAL_KEY_PATTERN =
+  /secret|seed|password|passphrase|credential|authorization|bearer|cookie|(?:access|refresh|auth|session|api)_?token|(?:^|_|private|api|signing)key/i;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isSensitiveCredentialKey(key: string): boolean {
+  if (/public/i.test(key)) return false;
+  return SENSITIVE_CREDENTIAL_KEY_PATTERN.test(key);
+}
+
+function hasValidProjectionPath(field: string): boolean {
+  if (typeof field !== "string" || field.trim() === "") return false;
+  const segments = field.split(".");
+  for (const segment of segments) {
+    if (segment.trim() === "" || UNSAFE_KEYS.has(segment)) return false;
+  }
+  return true;
+}
+
 /**
- * Resolves the decision for a nested path (`"customer.ipAddress"`) first,
+ * Extracts top-level and dot-path projected fields from `rawRecord` using only
+ * own properties (never prototype chain lookups) in O(K * depth) time.
+ */
+function projectRecord(
+  rawRecord: Record<string, unknown>,
+  projection: readonly string[]
+): Record<string, unknown> {
+  const projected: Record<string, unknown> = {};
+  for (const field of projection) {
+    if (!field.includes(".")) {
+      if (Object.prototype.hasOwnProperty.call(rawRecord, field)) {
+        projected[field] = rawRecord[field];
+      }
+      continue;
+    }
+    const segments = field.split(".");
+    let sourceCursor: unknown = rawRecord;
+    let found = true;
+    for (const seg of segments) {
+      if (
+        !isPlainRecord(sourceCursor) ||
+        !Object.prototype.hasOwnProperty.call(sourceCursor, seg)
+      ) {
+        found = false;
+        break;
+      }
+      sourceCursor = sourceCursor[seg];
+    }
+    if (!found) continue;
+
+    let targetCursor = projected;
+    for (let i = 0; i < segments.length - 1; i++) {
+      const seg = segments[i];
+      const existing = targetCursor[seg];
+      if (!isPlainRecord(existing)) {
+        targetCursor[seg] = {};
+      }
+      targetCursor = targetCursor[seg] as Record<string, unknown>;
+    }
+    targetCursor[segments[segments.length - 1]] = sourceCursor;
+  }
+  return projected;
+}
+
+function scrubStringValue(value: string, preserveMuxedAddresses: boolean): string {
+  if (!preserveMuxedAddresses) {
+    return redact(value) as string;
+  }
+  // SEP-23/CAP-27 accurate scrubbing: redact 56-char 'S' secret seeds and Bearer
+  // tokens while preserving 69-char public muxed account addresses ('M...').
+  return value
+    .replace(STELLAR_SECRET_SEED_PATTERN, MASK_PLACEHOLDER)
+    .replace(BEARER_TOKEN_PATTERN, MASK_PLACEHOLDER);
+}
+
+/**
+ * Resolves the decision for a nested path (`"customer.ipAddress"`) first in O(1),
  * falling back to the leaf field name (`"ipAddress"`).
  */
 export function decideFieldPath(
@@ -218,14 +333,21 @@ export function decideFieldPath(
   leafKey: string,
   policy: FieldPolicy
 ): FieldDecision {
-  const exactRule = policy.rules.find((r) => r.field === path);
-  if (exactRule) return decideField(path, policy);
+  if (getRuleIndex(policy.rules).has(path)) {
+    return decideField(path, policy);
+  }
   return decideField(leafKey, policy);
 }
 
 export interface DeepRedactOptions {
   readonly scrubEmbeddedSecrets?: boolean;
   readonly maxDepth?: number;
+  /**
+   * When true, applies SEP-23-accurate secret scrubbing so 69-char public
+   * Stellar muxed addresses (`M...`) are preserved while 56-char `S...` secret
+   * seeds and Bearer tokens are redacted. Defaults to false for compatibility.
+   */
+  readonly preserveMuxedAddresses?: boolean;
 }
 
 function redactValueDeep(
@@ -234,55 +356,100 @@ function redactValueDeep(
   policy: FieldPolicy,
   options: Required<DeepRedactOptions>,
   depth: number,
-  redactedPaths: Set<string>
+  redactedPaths: Set<string>,
+  activePath: Set<object>
 ): { ok: true; value: unknown } | { ok: false; errorField: string; reason: string } {
   if (typeof value === "string") {
-    return { ok: true, value: options.scrubEmbeddedSecrets ? redact(value) : value };
+    return {
+      ok: true,
+      value: options.scrubEmbeddedSecrets
+        ? scrubStringValue(value, options.preserveMuxedAddresses)
+        : value
+    };
+  }
+  if (value === null || typeof value !== "object") {
+    return { ok: true, value };
+  }
+  if (activePath.has(value)) {
+    return { ok: true, value: "[CIRCULAR]" };
   }
   if (depth >= options.maxDepth) {
     return { ok: true, value: "[MAX_DEPTH_REACHED]" };
   }
-  if (Array.isArray(value)) {
-    const out: unknown[] = [];
-    for (const item of value) {
-      const res = redactValueDeep(item, pathPrefix, policy, options, depth + 1, redactedPaths);
-      if (!res.ok) return res;
-      out.push(res.value);
+
+  activePath.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const out: unknown[] = [];
+      for (const item of value) {
+        const res = redactValueDeep(
+          item,
+          pathPrefix,
+          policy,
+          options,
+          depth + 1,
+          redactedPaths,
+          activePath
+        );
+        if (!res.ok) return res;
+        out.push(res.value);
+      }
+      return { ok: true, value: out };
     }
-    return { ok: true, value: out };
-  }
-  if (isPlainRecord(value)) {
-    const out: Record<string, unknown> = {};
-    for (const [key, child] of Object.entries(value)) {
-      if (UNSAFE_KEYS.has(key)) continue;
-      const fullPath = pathPrefix ? `${pathPrefix}.${key}` : key;
-      const decision = decideFieldPath(fullPath, key, policy);
-      switch (decision.action) {
-        case "omit":
-          redactedPaths.add(fullPath);
-          break;
-        case "mask":
-          out[key] = MASK_PLACEHOLDER;
-          redactedPaths.add(fullPath);
-          break;
-        case "error":
-          return { ok: false, errorField: fullPath, reason: decision.reason };
-        case "allow": {
-          const childRes = redactValueDeep(child, fullPath, policy, options, depth + 1, redactedPaths);
-          if (!childRes.ok) return childRes;
-          out[key] = childRes.value;
-          break;
+    if (isPlainRecord(value)) {
+      const out: Record<string, unknown> = {};
+      for (const [key, child] of Object.entries(value)) {
+        if (UNSAFE_KEYS.has(key)) continue;
+        const fullPath = pathPrefix ? `${pathPrefix}.${key}` : key;
+        const decision = decideFieldPath(fullPath, key, policy);
+        switch (decision.action) {
+          case "omit":
+            redactedPaths.add(fullPath);
+            break;
+          case "mask":
+            out[key] = MASK_PLACEHOLDER;
+            redactedPaths.add(fullPath);
+            break;
+          case "error":
+            return { ok: false, errorField: fullPath, reason: decision.reason };
+          case "allow": {
+            if (
+              options.scrubEmbeddedSecrets &&
+              decision.reason === "no rule" &&
+              typeof child === "string" &&
+              isSensitiveCredentialKey(key)
+            ) {
+              out[key] = MASK_PLACEHOLDER;
+              redactedPaths.add(fullPath);
+              break;
+            }
+            const childRes = redactValueDeep(
+              child,
+              fullPath,
+              policy,
+              options,
+              depth + 1,
+              redactedPaths,
+              activePath
+            );
+            if (!childRes.ok) return childRes;
+            out[key] = childRes.value;
+            break;
+          }
         }
       }
+      return { ok: true, value: out };
     }
-    return { ok: true, value: out };
+    return { ok: true, value };
+  } finally {
+    activePath.delete(value);
   }
-  return { ok: true, value };
 }
 
 /**
- * Recursively applies field policy across nested objects and arrays,
- * matching dot-paths and leaf names while scrubbing embedded secrets.
+ * Recursively applies field policy across nested objects and arrays in O(V) time
+ * and O(maxDepth) stack space, handling cycles safely (`[CIRCULAR]`), matching
+ * dot-paths and leaf names in O(1), and scrubbing embedded/keyed secrets.
  */
 export function applyFieldPolicyDeep(
   record: Record<string, unknown>,
@@ -291,10 +458,12 @@ export function applyFieldPolicyDeep(
 ): RedactResult {
   const resolved: Required<DeepRedactOptions> = {
     scrubEmbeddedSecrets: options.scrubEmbeddedSecrets ?? true,
-    maxDepth: Math.max(1, Math.min(MAX_REDACT_DEPTH, options.maxDepth ?? MAX_REDACT_DEPTH))
+    maxDepth: Math.max(1, Math.min(MAX_REDACT_DEPTH, options.maxDepth ?? MAX_REDACT_DEPTH)),
+    preserveMuxedAddresses: options.preserveMuxedAddresses ?? false
   };
   const redactedPaths = new Set<string>();
-  const res = redactValueDeep(record, "", policy, resolved, 0, redactedPaths);
+  const activePath = new Set<object>();
+  const res = redactValueDeep(record, "", policy, resolved, 0, redactedPaths, activePath);
   if (!res.ok) {
     return { ok: false, errorField: res.errorField, reason: res.reason };
   }
@@ -323,6 +492,7 @@ export interface PrivacySafeBatchExportRequest {
   readonly strictProjection?: boolean;
   readonly allowEmpty?: boolean;
   readonly scrubEmbeddedSecrets?: boolean;
+  readonly preserveMuxedAddresses?: boolean;
   readonly now?: number | Date;
 }
 
@@ -339,9 +509,11 @@ export interface PrivacySafeBatchExportOutcome {
 
 /**
  * Privacy-safe field-authorized batch export:
- * enforces scope authorization, validates explicit projections, applies recursive
- * redaction + secret scrubbing, fails closed on denied/error fields with zero partial
- * leaks, and emits a deterministic SHA-256 export digest.
+ * enforces scope authorization, validates explicit projections (including
+ * nested dot-paths and segment-level prototype-pollution guards), applies O(1)
+ * indexed recursive redaction + cycle-safe secret scrubbing, fails closed on
+ * denied/error fields with zero partial leaks, and emits a canonical SHA-256
+ * export digest invariant to input key order.
  */
 export function exportPrivacySafeFieldAuthorizedBatch(
   request: PrivacySafeBatchExportRequest
@@ -377,7 +549,7 @@ export function exportPrivacySafeFieldAuthorizedBatch(
     }
     const seen = new Set<string>();
     for (const f of request.fields) {
-      if (typeof f !== "string" || f.trim() === "" || UNSAFE_KEYS.has(f) || seen.has(f)) {
+      if (!hasValidProjectionPath(f) || seen.has(f)) {
         return err("export_invalid_request", `invalid or duplicate field "${String(f)}"`);
       }
       seen.add(f);
@@ -404,19 +576,11 @@ export function exportPrivacySafeFieldAuthorizedBatch(
     if (!isPlainRecord(rawRecord)) {
       return err("export_invalid_request", "every record must be a plain object");
     }
-    let candidate: Record<string, unknown> = rawRecord;
-    if (projection) {
-      const projected: Record<string, unknown> = {};
-      for (const field of projection) {
-        if (field in rawRecord) {
-          projected[field] = rawRecord[field];
-        }
-      }
-      candidate = projected;
-    }
+    const candidate = projection ? projectRecord(rawRecord, projection) : rawRecord;
 
     const redacted = applyFieldPolicyDeep(candidate, policy, {
-      scrubEmbeddedSecrets: request.scrubEmbeddedSecrets
+      scrubEmbeddedSecrets: request.scrubEmbeddedSecrets,
+      preserveMuxedAddresses: request.preserveMuxedAddresses
     });
     if (!redacted.ok) {
       // Fail closed: discard any previously processed records so nothing partial escapes.
@@ -439,7 +603,7 @@ export function exportPrivacySafeFieldAuthorizedBatch(
 
   const exportedAt = new Date(nowMs).toISOString();
   const exportDigest = sha256Hex(
-    JSON.stringify({
+    canonicalize({
       schemaVersion: request.schemaVersion,
       scope: auth.value,
       exportedAt,

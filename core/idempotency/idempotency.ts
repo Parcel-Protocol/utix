@@ -258,6 +258,20 @@ export function createIdempotencyStore(options: IdempotencyOptions = {}): Idempo
   }
 
   const knownKeys = new Set<string>();
+  // Bounded LRU tombstone set of recently expired keys so concurrent late
+  // retries after expiry all receive `idempotency_key_expired` instead of
+  // silently reclaiming the key after the first caller deletes it.
+  const MAX_EXPIRED_TOMBSTONES = 1_024;
+  const expiredKeys = new Set<string>();
+
+  function recordExpiredKey(key: string): void {
+    expiredKeys.delete(key);
+    expiredKeys.add(key);
+    if (expiredKeys.size > MAX_EXPIRED_TOMBSTONES) {
+      const oldest = expiredKeys.keys().next().value as string | undefined;
+      if (oldest !== undefined) expiredKeys.delete(oldest);
+    }
+  }
 
   function claim(request: BeginRequest): IdempotencyRecord {
     const startedAt = now();
@@ -298,6 +312,15 @@ export function createIdempotencyStore(options: IdempotencyOptions = {}): Idempo
 
       const existing = read<T>(request.key);
       if (!existing) {
+        if (expiredKeys.has(request.key)) {
+          telemetry(
+            "idempotency.rejected",
+            { operation: request.operation, key: request.key },
+            "failure",
+            "idempotency_key_expired"
+          );
+          return err("idempotency_key_expired");
+        }
         const record = claim(request) as IdempotencyRecord<T>;
         telemetry("idempotency.claimed", { operation: record.operation, key: record.key }, "success");
         return ok({ replay: false, record });
@@ -307,6 +330,8 @@ export function createIdempotencyStore(options: IdempotencyOptions = {}): Idempo
       // either duplicate the side effect or hide the gap.
       if (Date.parse(existing.expiresAt) <= now()) {
         remove(existing.key);
+        knownKeys.delete(existing.key);
+        recordExpiredKey(existing.key);
         telemetry(
           "idempotency.rejected",
           { operation: existing.operation, key: existing.key },
@@ -409,6 +434,8 @@ export function createIdempotencyStore(options: IdempotencyOptions = {}): Idempo
       if (!record) return err("idempotency_not_found");
       if (Date.parse(record.expiresAt) <= now()) {
         remove(record.key);
+        knownKeys.delete(record.key);
+        recordExpiredKey(record.key);
         return err("idempotency_key_expired");
       }
       return ok(record);
@@ -420,6 +447,7 @@ export function createIdempotencyStore(options: IdempotencyOptions = {}): Idempo
         if (Date.parse(record.expiresAt) <= at) {
           remove(record.key);
           knownKeys.delete(record.key);
+          recordExpiredKey(record.key);
           dropped += 1;
         }
       }
@@ -436,6 +464,7 @@ export function createIdempotencyStore(options: IdempotencyOptions = {}): Idempo
     reset(): void {
       for (const record of all()) remove(record.key);
       knownKeys.clear();
+      expiredKeys.clear();
     }
   };
 }

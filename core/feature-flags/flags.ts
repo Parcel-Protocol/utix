@@ -56,8 +56,29 @@ const defaults: Record<string, boolean> = {
 const emergencyDisables = new Map<string, EmergencyDisableRecord>();
 let globalEmergencyKillSwitch: EmergencyDisableRecord | null = null;
 
+interface CompiledRolloutTargets {
+  readonly allowlist?: ReadonlySet<string>;
+  readonly blocklist?: ReadonlySet<string>;
+  readonly allowedNetworks?: ReadonlySet<string>;
+}
+
 const rolloutConfigs = new Map<string, RolloutConfig>();
+const compiledRolloutTargets = new Map<string, CompiledRolloutTargets>();
 const circuitBreakers = new Map<string, CircuitBreakerState>();
+
+function compileTargets(config: RolloutConfig): CompiledRolloutTargets {
+  return {
+    allowlist: config.allowlist?.length
+      ? new Set(config.allowlist.map((id) => id.trim()))
+      : undefined,
+    blocklist: config.blocklist?.length
+      ? new Set(config.blocklist.map((id) => id.trim()))
+      : undefined,
+    allowedNetworks: config.allowedNetworks?.length
+      ? new Set(config.allowedNetworks)
+      : undefined
+  };
+}
 
 /** Computes a uniform, deterministic 0-99 bucket for canary rollouts. */
 export function computeRolloutBucket(flag: string, subjectId: string): number {
@@ -69,9 +90,11 @@ export function computeRolloutBucket(flag: string, subjectId: string): number {
   return Math.abs((hash >>> 0) % 100);
 }
 
-/** Configures rollout parameters for a feature flag. */
+/** Configures rollout parameters for a feature flag and pre-indexes targeting Sets for O(1) evaluation. */
 export function configureRollout(flag: FeatureFlag, config: RolloutConfig): void {
-  rolloutConfigs.set(flag, { ...config });
+  const copy: RolloutConfig = { ...config };
+  rolloutConfigs.set(flag, copy);
+  compiledRolloutTargets.set(flag, compileTargets(copy));
 }
 
 /** Triggers emergency disablement (kill switch) for a specific flag. */
@@ -112,6 +135,11 @@ export function triggerGlobalEmergencyKillSwitch(options?: { reason?: string; ac
     triggeredBy: options?.actor ?? "maintainer",
     triggeredAt: new Date().toISOString()
   };
+}
+
+/** Returns the active global emergency kill-switch record, if any (read-only copy). */
+export function getGlobalEmergencyKillSwitchRecord(): EmergencyDisableRecord | null {
+  return globalEmergencyKillSwitch?.active ? { ...globalEmergencyKillSwitch } : null;
 }
 
 /** Clears the global emergency kill switch. */
@@ -192,14 +220,15 @@ export function isFeatureEnabled(flag: FeatureFlag, context?: RolloutContext): b
   }
 
   const config = rolloutConfigs.get(flag);
+  const targets = compiledRolloutTargets.get(flag);
 
-  // 3. Subject Allowlist / Blocklist Guardrails
-  if (context?.subjectId && config) {
+  // 3. Subject Allowlist / Blocklist Guardrails — O(1) Set lookup
+  if (context?.subjectId && targets) {
     const subject = context.subjectId.trim();
-    if (config.blocklist && config.blocklist.includes(subject)) {
+    if (targets.blocklist?.has(subject)) {
       return false;
     }
-    if (config.allowlist && config.allowlist.includes(subject)) {
+    if (targets.allowlist?.has(subject)) {
       return true;
     }
   }
@@ -210,9 +239,9 @@ export function isFeatureEnabled(flag: FeatureFlag, context?: RolloutContext): b
     return envVal;
   }
 
-  // 5. Network Targeting Guardrail
-  if (context?.network && config?.allowedNetworks && config.allowedNetworks.length > 0) {
-    if (!config.allowedNetworks.includes(context.network)) {
+  // 5. Network Targeting Guardrail — O(1) Set lookup
+  if (context?.network && targets?.allowedNetworks) {
+    if (!targets.allowedNetworks.has(context.network)) {
       return false;
     }
   }
@@ -261,5 +290,6 @@ export function resetRolloutEngine(): void {
   emergencyDisables.clear();
   globalEmergencyKillSwitch = null;
   rolloutConfigs.clear();
+  compiledRolloutTargets.clear();
   circuitBreakers.clear();
 }

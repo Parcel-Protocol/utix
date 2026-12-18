@@ -22,9 +22,11 @@ import {
   clearGlobalEmergencyKillSwitch,
   configureRollout,
   getEmergencyDisableRecord,
+  getGlobalEmergencyKillSwitchRecord,
   getRolloutStatus,
   isEmergencyDisabled,
   isFeatureEnabled,
+  resetCircuitBreaker,
   triggerEmergencyDisable,
   triggerGlobalEmergencyKillSwitch,
   type EmergencyDisableRecord,
@@ -46,6 +48,11 @@ export interface RolloutGuardScope {
   readonly errorThresholdPercent?: number; // default: 20%
   readonly maxConsecutiveFailures?: number; // default: 3 for high/critical, 5 for medium
   readonly minSamples?: number; // default: 5
+  /**
+   * Optional bounded sliding-window size (O(1) time per record, O(W) bytes).
+   * Prevents historical successes from diluting sudden error spikes.
+   */
+  readonly windowSize?: number;
 }
 
 export interface StateConsistencyCheck<T = unknown> {
@@ -93,8 +100,25 @@ export class RolloutGuard<T = unknown> {
   private consecutiveFailures = 0;
   private tripped = false;
   private lastReport: RollbackVerificationReport | null = null;
+  // Fixed-capacity ring buffer (1 byte/sample): O(1) update, O(W) bounded space.
+  private readonly windowBuffer: Uint8Array | null;
+  private windowCursor = 0;
+  private windowCount = 0;
+  private windowFailures = 0;
 
   constructor(scope: RolloutGuardScope, options?: RolloutGuardOptions<T>) {
+    const effectiveMinSamples = scope.minSamples ?? 5;
+    if (
+      scope.windowSize !== undefined &&
+      (!Number.isSafeInteger(scope.windowSize) || scope.windowSize < 1)
+    ) {
+      throw new RangeError(`windowSize must be a positive safe integer, received ${scope.windowSize}`);
+    }
+    if (scope.windowSize !== undefined && scope.windowSize < effectiveMinSamples) {
+      throw new RangeError(
+        `windowSize (${scope.windowSize}) must be >= minSamples (${effectiveMinSamples})`
+      );
+    }
     this.id = `guard-${scope.flag}-${Date.now()}`;
     this.scope = {
       errorThresholdPercent: 20,
@@ -103,6 +127,7 @@ export class RolloutGuard<T = unknown> {
       ...scope
     };
     this.options = options ?? {};
+    this.windowBuffer = scope.windowSize !== undefined ? new Uint8Array(scope.windowSize) : null;
 
     // Apply baseline rollout configuration
     const rolloutCfg: RolloutConfig = {
@@ -116,6 +141,27 @@ export class RolloutGuard<T = unknown> {
     configureRollout(this.scope.flag, rolloutCfg);
   }
 
+  private pushWindowSample(failed: 0 | 1): void {
+    if (!this.windowBuffer) return;
+    if (this.windowCount === this.windowBuffer.length) {
+      this.windowFailures -= this.windowBuffer[this.windowCursor];
+    } else {
+      this.windowCount += 1;
+    }
+    this.windowBuffer[this.windowCursor] = failed;
+    this.windowFailures += failed;
+    this.windowCursor = (this.windowCursor + 1) % this.windowBuffer.length;
+  }
+
+  private activeErrorRate(): { total: number; errorRate: number } {
+    if (this.windowBuffer) {
+      const total = this.windowCount;
+      return { total, errorRate: total > 0 ? (this.windowFailures / total) * 100 : 0 };
+    }
+    const total = this.successes + this.failures;
+    return { total, errorRate: total > 0 ? (this.failures / total) * 100 : 0 };
+  }
+
   /**
    * Evaluates if the guarded feature flag is active for the context.
    */
@@ -125,16 +171,17 @@ export class RolloutGuard<T = unknown> {
   }
 
   /**
-   * Records a successful operation under this guarded rollout.
+   * Records a successful operation under this guarded rollout in O(1) time.
    */
   public recordSuccess(): void {
     if (this.tripped) return;
     this.successes += 1;
     this.consecutiveFailures = 0;
+    this.pushWindowSample(0);
   }
 
   /**
-   * Records an operational failure. If failure thresholds or consecutive
+   * Records an operational failure in O(1) time. If failure thresholds or consecutive
    * failure limits are breached, automatically triggers rollback & verification.
    */
   public recordFailure(reason = "Operational failure"): RollbackVerificationReport | null {
@@ -142,9 +189,9 @@ export class RolloutGuard<T = unknown> {
 
     this.failures += 1;
     this.consecutiveFailures += 1;
+    this.pushWindowSample(1);
 
-    const total = this.successes + this.failures;
-    const errorRate = (this.failures / total) * 100;
+    const { total, errorRate } = this.activeErrorRate();
 
     const breachedConsecutive = this.consecutiveFailures >= (this.scope.maxConsecutiveFailures ?? 3);
     const breachedRate = total >= (this.scope.minSamples ?? 5) && errorRate >= (this.scope.errorThresholdPercent ?? 20);
@@ -182,22 +229,39 @@ export class RolloutGuard<T = unknown> {
       now: new Date(now)
     });
 
-    // 2. Run post-rollback state verification
+    // 2. Run exception-safe post-rollback state verification and re-verify remediations
     const violations: string[] = [];
     const remediations: string[] = [];
 
-    const state = this.options.stateProvider ? this.options.stateProvider() : undefined;
+    let state: T | undefined;
+    if (this.options.stateProvider) {
+      try {
+        state = this.options.stateProvider();
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "stateProvider_failed";
+        violations.push(`stateProvider: ${message}`);
+      }
+    }
+
     if (state !== undefined && this.options.consistencyChecks) {
       for (const check of this.options.consistencyChecks) {
-        const result = check.check(state);
-        if (!result.valid) {
-          violations.push(`${check.name}: ${result.violation ?? "Invariant violated"}`);
-          if (check.remediate) {
-            const remResult = check.remediate(state);
-            if (remResult.remediated) {
-              remediations.push(`${check.name}: ${remResult.details ?? "Remediated successfully"}`);
+        try {
+          const result = check.check(state);
+          if (!result.valid) {
+            violations.push(`${check.name}: ${result.violation ?? "Invariant violated"}`);
+            if (check.remediate) {
+              const remResult = check.remediate(state);
+              if (remResult.remediated) {
+                const postCheck = check.check(state);
+                if (postCheck.valid) {
+                  remediations.push(`${check.name}: ${remResult.details ?? "Remediated successfully"}`);
+                }
+              }
             }
           }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "check_threw";
+          violations.push(`${check.name}: ${message}`);
         }
       }
     }
@@ -259,7 +323,7 @@ export class RolloutGuard<T = unknown> {
    */
   public getMetrics(): GuardMetrics {
     const total = this.successes + this.failures;
-    const errorRate = total > 0 ? (this.failures / total) * 100 : 0;
+    const { errorRate } = this.activeErrorRate();
     return {
       successes: this.successes,
       failures: this.failures,
@@ -310,8 +374,38 @@ export class RolloutGuard<T = unknown> {
   }
 
   /**
+   * Bounded retry wrapper around `execute`: retries retryable failures up to
+   * `maxAttempts` (clamped 1..10) and short-circuits immediately if the guard
+   * trips or an emergency kill switch activates between attempts.
+   */
+  public async executeWithRetry<R, E extends string = string>(
+    context: RolloutContext | undefined,
+    fn: (attempt: number) => Result<R, E> | Promise<Result<R, E>>,
+    options: {
+      readonly maxAttempts?: number;
+      readonly isRetryable?: (code: E | "rollout_execution_failed") => boolean;
+    } = {}
+  ): Promise<Result<R, E | "rollout_disabled" | "rollout_execution_failed">> {
+    const maxAttempts = Math.max(1, Math.min(10, Math.floor(options.maxAttempts ?? 2)));
+    const isRetryable = options.isRetryable ?? (() => true);
+    let lastOutcome: Result<R, E | "rollout_disabled" | "rollout_execution_failed"> = err("rollout_disabled");
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      if (!this.isEnabled(context)) {
+        return err("rollout_disabled");
+      }
+      lastOutcome = await this.execute(context, () => fn(attempt));
+      if (lastOutcome.ok) return lastOutcome;
+      if (lastOutcome.code === "rollout_disabled") return lastOutcome;
+      if (this.tripped || !isRetryable(lastOutcome.code)) return lastOutcome;
+    }
+
+    return lastOutcome;
+  }
+
+  /**
    * Authorized recovery path after a guard trip: verifies consistency checks pass
-   * before clearing the kill switch and re-arming metrics.
+   * before clearing the kill switch, resetting the circuit breaker, and re-arming metrics.
    */
   public resetAfterRecovery(
     auth: AuthContext,
@@ -340,7 +434,12 @@ export class RolloutGuard<T = unknown> {
     this.successes = 0;
     this.failures = 0;
     this.consecutiveFailures = 0;
+    this.windowCursor = 0;
+    this.windowCount = 0;
+    this.windowFailures = 0;
+    if (this.windowBuffer) this.windowBuffer.fill(0);
     clearEmergencyDisable(this.scope.flag);
+    resetCircuitBreaker(this.scope.flag);
     auditKillSwitch(this.scope.flag, auth, "clear", "allowed", trimmed);
     return ok(wasTripped);
   }
@@ -450,6 +549,13 @@ export interface AuthorizedRolloutConfigOutcome {
   readonly appliedConfig: RolloutConfig;
 }
 
+export interface AuthorizedRolloutConfigOptions {
+  /** Maximum allowed single-step percentage increase (ramp-downs are always allowed). */
+  readonly maxStepPercent?: number;
+  /** When true, refuses ramping percentage up while the flag is emergency-disabled or breaker-tripped. */
+  readonly enforceActiveGuardrails?: boolean;
+}
+
 function validateRolloutConfig(config: RolloutConfig): string[] {
   const issues: string[] = [];
   if (config.percentage !== undefined) {
@@ -479,11 +585,28 @@ function validateRolloutConfig(config: RolloutConfig): string[] {
       }
     }
   }
-  if (config.allowlist && config.blocklist) {
-    const blocked = new Set(config.blocklist);
+  if (config.allowlist) {
     for (const id of config.allowlist) {
-      if (blocked.has(id)) {
-        issues.push(`subject "${id}" cannot appear in both allowlist and blocklist`);
+      if (typeof id !== "string" || id.trim().length === 0) {
+        issues.push("allowlist entries must be non-empty strings");
+        break;
+      }
+    }
+  }
+  if (config.blocklist) {
+    for (const id of config.blocklist) {
+      if (typeof id !== "string" || id.trim().length === 0) {
+        issues.push("blocklist entries must be non-empty strings");
+        break;
+      }
+    }
+  }
+  if (config.allowlist && config.blocklist) {
+    const blocked = new Set(config.blocklist.map((id) => id.trim()));
+    for (const id of config.allowlist) {
+      const normalized = id.trim();
+      if (normalized && blocked.has(normalized)) {
+        issues.push(`subject "${normalized}" cannot appear in both allowlist and blocklist`);
       }
     }
   }
@@ -497,17 +620,41 @@ function validateRolloutConfig(config: RolloutConfig): string[] {
 export function authorizedConfigureRollout(
   flag: FeatureFlag,
   auth: AuthContext,
-  config: RolloutConfig
+  config: RolloutConfig,
+  options?: AuthorizedRolloutConfigOptions
 ): Result<AuthorizedRolloutConfigOutcome, RolloutConfigError, readonly string[]> {
   if (!hasPermission(auth.role, "admin:config")) {
     auditKillSwitch(flag, auth, "disable", "denied", "configure_rollout", "permission_denied");
     return err("permission_denied");
   }
   const issues = validateRolloutConfig(config);
+  const status = getRolloutStatus(flag);
+  const previousConfig = status.config;
+
+  if (options?.maxStepPercent !== undefined) {
+    if (!Number.isFinite(options.maxStepPercent) || options.maxStepPercent <= 0 || options.maxStepPercent > 100) {
+      issues.push("maxStepPercent must be a finite number in (0, 100]");
+    } else if (config.percentage !== undefined) {
+      const prevPct = previousConfig?.percentage ?? 0;
+      const delta = config.percentage - prevPct;
+      if (delta > options.maxStepPercent) {
+        issues.push(`percentage increase (${delta}%) exceeds maxStepPercent (${options.maxStepPercent}%)`);
+      }
+    }
+  }
+
+  if (
+    options?.enforceActiveGuardrails &&
+    (status.emergencyDisabled || status.circuitBreakerTripped) &&
+    config.percentage !== undefined &&
+    config.percentage > (previousConfig?.percentage ?? 0)
+  ) {
+    issues.push("cannot ramp percentage upward while emergency kill switch or circuit breaker is active");
+  }
+
   if (issues.length > 0) {
     return err("invalid_rollout_config", issues);
   }
-  const previousConfig = getRolloutStatus(flag).config;
   const appliedConfig: RolloutConfig = { ...config };
   configureRollout(flag, appliedConfig);
   recordAudit({
@@ -523,7 +670,8 @@ export function authorizedConfigureRollout(
 }
 
 /**
- * Authorized global kill-switch toggle with mandatory reason on enable and audit logging.
+ * Authorized global kill-switch toggle with mandatory reason on enable,
+ * idempotent retries (preserving the original active record), and audit logging.
  */
 export function authorizedGlobalKillSwitch(
   auth: AuthContext,
@@ -537,8 +685,10 @@ export function authorizedGlobalKillSwitch(
   if (enable) {
     const reason = options.reason?.trim();
     if (!reason) return err("reason_required");
-    triggerGlobalEmergencyKillSwitch({ reason, actor: auth.userId ?? auth.role });
-    auditKillSwitch("*", auth, "disable", "allowed", reason);
+    if (!getGlobalEmergencyKillSwitchRecord()) {
+      triggerGlobalEmergencyKillSwitch({ reason, actor: auth.userId ?? auth.role });
+      auditKillSwitch("*", auth, "disable", "allowed", reason);
+    }
     return ok({ active: true });
   }
   clearGlobalEmergencyKillSwitch();
