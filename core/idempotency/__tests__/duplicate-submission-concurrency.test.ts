@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { err, ok } from "@/core/result/result";
 import {
+  DUPLICATE_SUBMISSION_PERMISSION,
   createIdempotencyStore,
+  runAbandonAndRetryScenario,
+  runConcurrentExpiryRaceScenario,
   runConflictingSubmissionScenario,
+  runCrossOperationConflictScenario,
   runDuplicateSubmissionRetry,
   runDuplicateSubmissionScenario,
   runMixedActorRaceScenario,
@@ -145,6 +149,145 @@ describe("Issue #516: Duplicate-submission concurrency coverage", () => {
       });
       expect(conflictCheck.authorized).toBe(false);
       expect(conflictCheck.executions).toBe(0);
+    });
+  });
+});
+
+describe("Issue #567: Duplicate-submission concurrency edge cases and recovery", () => {
+  const DELEGATED = {
+    role: "viewer",
+    id: "viewer:delegated",
+    permissions: [DUPLICATE_SUBMISSION_PERMISSION]
+  } as const;
+
+  describe("normal path: deterministic in-flight contention with mixed actors", () => {
+    it("counts authorizedInFlight deterministically while blocking unauthorized interleaving", async () => {
+      const store = createIdempotencyStore();
+      const report = await runMixedActorRaceScenario<string>({
+        store,
+        key: "mixed-barrier-key-1",
+        operation: "soroban.sendTransaction",
+        request: { sequence: "1001" },
+        unauthorizedActors: [VIEWER, { role: "guest" }],
+        authorizedActor: DELEGATED,
+        run: async () => ok("tx-submitted")
+      });
+
+      expect(report.unauthorizedRejected).toBe(2);
+      expect(report.authorizedExecutions).toBe(1);
+      expect(report.authorizedInFlight).toBe(1);
+      expect(report.value).toBe("tx-submitted");
+    });
+  });
+
+  describe("failure paths: cross-operation collision and concurrent expiry race", () => {
+    it("rejects concurrent cross-operation key reuse with idempotency_key_conflict", async () => {
+      const store = createIdempotencyStore();
+      const report = await runCrossOperationConflictScenario<string>({
+        store,
+        key: "cross-op-key-1",
+        primaryOperation: "payment.submit",
+        conflictingOperation: "trustline.update",
+        request: { account: "GAAA", asset: "USDC" },
+        actor: MAINTAINER,
+        conflictAttempts: 5,
+        run: async () => ok("payment-ok")
+      });
+
+      expect(report.authorized).toBe(true);
+      expect(report.executions).toBe(1);
+      expect(report.conflicts).toBe(5);
+      expect(report.failures).toEqual([]);
+      expect(report.value).toBe("payment-ok");
+    });
+
+    it("rejects every concurrent late retry after expiry without silent re-execution", async () => {
+      let clock = 1_700_000_000_000;
+      const store = createIdempotencyStore({ ttlMs: 1_000, now: () => clock });
+
+      const report = await runConcurrentExpiryRaceScenario<string>({
+        store,
+        key: "expiry-race-key-1",
+        freshKey: "expiry-race-key-2",
+        operation: "soroban.sendTransaction",
+        request: { hash: "abc123" },
+        actor: SERVICE,
+        advancePastExpiry: () => {
+          clock += 2_000;
+        },
+        expiredConcurrency: 6,
+        run: async () => ok("tx-final")
+      });
+
+      expect(report.authorized).toBe(true);
+      expect(report.initialExecutions).toBe(1);
+      expect(report.expiredRejections).toBe(6);
+      expect(report.expiredExecutions).toBe(0);
+      expect(report.recoveryExecutions).toBe(1);
+      expect(report.recovered).toBe(true);
+      expect(report.value).toBe("tx-final");
+    });
+  });
+
+  describe("retry and rollback paths: pre-commit abandon vs post-commit failure", () => {
+    it("releases an abandoned pre-commit claim so a concurrent retry wave executes once", async () => {
+      const store = createIdempotencyStore();
+      const report = await runAbandonAndRetryScenario<string>({
+        store,
+        key: "abandon-retry-key-1",
+        operation: "soroban.sendTransaction",
+        request: { sequence: "42" },
+        actor: SERVICE,
+        retryConcurrency: 5,
+        run: async () => ok("reclaimed-ok")
+      });
+
+      expect(report.authorized).toBe(true);
+      expect(report.abandoned).toBe(true);
+      expect(report.recovered).toBe(true);
+      expect(report.retry.executions).toBe(1);
+      expect(report.retry.inFlight + report.retry.replays).toBe(4);
+      expect(report.retry.value).toBe("reclaimed-ok");
+    });
+  });
+
+  describe("authorization paths across new concurrency scenarios", () => {
+    it("denies unauthorized actors before touching the idempotency store", async () => {
+      const store = createIdempotencyStore();
+
+      const crossOp = await runCrossOperationConflictScenario<string>({
+        store,
+        key: "unauth-cross-op-1",
+        primaryOperation: "payment.submit",
+        conflictingOperation: "trustline.update",
+        actor: VIEWER,
+        run: async () => ok("never")
+      });
+      expect(crossOp.authorized).toBe(false);
+      expect(crossOp.executions).toBe(0);
+
+      const abandoned = await runAbandonAndRetryScenario<string>({
+        store,
+        key: "unauth-abandon-1",
+        operation: "payment.submit",
+        actor: VIEWER,
+        run: async () => ok("never")
+      });
+      expect(abandoned.authorized).toBe(false);
+      expect(abandoned.abandoned).toBe(false);
+
+      const expiry = await runConcurrentExpiryRaceScenario<string>({
+        store,
+        key: "unauth-expiry-1",
+        freshKey: "unauth-expiry-2",
+        operation: "payment.submit",
+        actor: VIEWER,
+        advancePastExpiry: () => undefined,
+        run: async () => ok("never")
+      });
+      expect(expiry.authorized).toBe(false);
+      expect(expiry.initialExecutions).toBe(0);
+      expect(store.list()).toHaveLength(0);
     });
   });
 });

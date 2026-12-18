@@ -1,3 +1,4 @@
+import { Keypair } from "@stellar/stellar-sdk";
 import { describe, expect, it } from "vitest";
 import { EXPORT_CURRENT_SCHEMA_VERSION, type ExportActor } from "../exporter";
 import {
@@ -169,6 +170,178 @@ describe("Issue #517: Privacy-safe field-authorized exports", () => {
           strictProjection: true
         })
       ).toMatchObject({ ok: false, code: "field_authorization_denied" });
+    });
+  });
+});
+
+describe("Issue #568: Privacy-safe field-authorized export hardening", () => {
+  // Exact SEP-23 lengths: real SDK Keypair seed/pubkey (56 chars) and 69-char M... muxed account containing 'S' early.
+  const REAL_KEYPAIR = Keypair.random();
+  const VALID_SEED_56 = REAL_KEYPAIR.secret();
+  const VALID_PUBKEY_56 = REAL_KEYPAIR.publicKey();
+  const VALID_MUXED_WITH_S_69 = "MAAAAS" + "C".repeat(63);
+
+  describe("normal path: nested dot-path projection, credential scrubbing, and SEP-23 accuracy", () => {
+    it("projects nested dot-paths safely and ignores prototype properties", () => {
+      const res = exportPrivacySafeFieldAuthorizedBatch({
+        actor: MAINTAINER,
+        scope: "maintainer",
+        schemaVersion: EXPORT_CURRENT_SCHEMA_VERSION,
+        records: [
+          {
+            id: "tx-1",
+            customer: { name: "Alice", tier: "pro", ipAddress: "198.51.100.1" },
+            unused: "drop-me"
+          }
+        ],
+        fields: ["id", "customer.name", "toString"],
+        now: 1_700_000_000_000
+      });
+
+      expect(res.ok).toBe(true);
+      if (!res.ok) return;
+      expect(res.value.records[0]).toEqual({ id: "tx-1", customer: { name: "Alice" } });
+      expect(Object.prototype.hasOwnProperty.call(res.value.records[0], "toString")).toBe(false);
+    });
+
+    it("scrubs 56-char Stellar secret seeds and unruled credential keys while preserving public/muxed addresses", () => {
+      const res = exportPrivacySafeFieldAuthorizedBatch({
+        actor: USER,
+        scope: "own",
+        schemaVersion: EXPORT_CURRENT_SCHEMA_VERSION,
+        records: [
+          {
+            id: "tx-sep23",
+            publicKey: VALID_PUBKEY_56,
+            muxedDestination: VALID_MUXED_WITH_S_69,
+            paging_token: "1234567890123456",
+            memo: `Leaked ${VALID_SEED_56} and Bearer tok_abc.123`,
+            nested: { password: "plain-password", apiKey: "sk_live_999", accessToken: "at_live_1" }
+          }
+        ],
+        preserveMuxedAddresses: true,
+        now: 1_700_000_000_000
+      });
+
+      expect(res.ok).toBe(true);
+      if (!res.ok) return;
+      const out = res.value.records[0] as Record<string, unknown>;
+      expect(out.publicKey).toBe(VALID_PUBKEY_56);
+      expect(out.muxedDestination).toBe(VALID_MUXED_WITH_S_69);
+      expect(out.paging_token).toBe("1234567890123456");
+      expect(out.memo).toBe("Leaked [REDACTED] and [REDACTED]");
+      expect((out.nested as Record<string, unknown>).password).toBe(MASK_PLACEHOLDER);
+      expect((out.nested as Record<string, unknown>).apiKey).toBe(MASK_PLACEHOLDER);
+      expect((out.nested as Record<string, unknown>).accessToken).toBe(MASK_PLACEHOLDER);
+      expect(res.value.redactedFields).toEqual([
+        "nested.accessToken",
+        "nested.apiKey",
+        "nested.password"
+      ]);
+    });
+  });
+
+  describe("failure paths: nested prototype pollution and circular graphs", () => {
+    it("rejects unsafe or malformed dot-path segments in projection", () => {
+      for (const bad of [["customer.__proto__"], ["a..b"], ["customer.constructor"], [".id"]]) {
+        expect(
+          exportPrivacySafeFieldAuthorizedBatch({
+            actor: MAINTAINER,
+            scope: "maintainer",
+            schemaVersion: EXPORT_CURRENT_SCHEMA_VERSION,
+            records: [{ id: "1" }],
+            fields: bad
+          })
+        ).toMatchObject({ ok: false, code: "export_invalid_request" });
+      }
+    });
+
+    it("terminates cycles with [CIRCULAR] in linear time while preserving shared acyclic references", () => {
+      const shared = { asset: "XLM" };
+      const cyclic: Record<string, unknown> = { id: "cyc-1", left: shared, right: shared };
+      cyclic.self = cyclic;
+
+      const res = exportPrivacySafeFieldAuthorizedBatch({
+        actor: USER,
+        scope: "own",
+        schemaVersion: EXPORT_CURRENT_SCHEMA_VERSION,
+        records: [cyclic],
+        now: 1_700_000_000_000
+      });
+
+      expect(res.ok).toBe(true);
+      if (!res.ok) return;
+      expect(res.value.records[0]).toEqual({
+        id: "cyc-1",
+        left: { asset: "XLM" },
+        right: { asset: "XLM" },
+        self: "[CIRCULAR]"
+      });
+    });
+  });
+
+  describe("retry path: canonical digest invariance across key ordering", () => {
+    it("produces byte-identical exportDigest regardless of input key insertion order", () => {
+      const a = exportPrivacySafeFieldAuthorizedBatch({
+        actor: USER,
+        scope: "own",
+        schemaVersion: EXPORT_CURRENT_SCHEMA_VERSION,
+        records: [{ id: "1", amount: "10", meta: { b: 2, a: 1 } }],
+        now: 1_700_000_000_000
+      });
+      const b = exportPrivacySafeFieldAuthorizedBatch({
+        actor: USER,
+        scope: "own",
+        schemaVersion: EXPORT_CURRENT_SCHEMA_VERSION,
+        records: [{ amount: "10", id: "1", meta: { a: 1, b: 2 } }],
+        now: 1_700_000_000_000
+      });
+
+      expect(a.ok && b.ok).toBe(true);
+      if (!a.ok || !b.ok) return;
+      expect(a.value.exportDigest).toBe(b.value.exportDigest);
+    });
+  });
+
+  describe("authorization path: strict nested projection and permission override", () => {
+    it("refuses unauthorized nested dot-paths in strictProjection mode and allows permitted actors", () => {
+      const records = [{ id: "1", customer: { ipAddress: "203.0.113.9", name: "Bob" } }];
+
+      expect(
+        exportPrivacySafeFieldAuthorizedBatch({
+          actor: USER,
+          scope: "own",
+          schemaVersion: EXPORT_CURRENT_SCHEMA_VERSION,
+          records,
+          fields: ["id", "customer.ipAddress"],
+          strictProjection: true
+        })
+      ).toMatchObject({ ok: false, code: "field_authorization_denied" });
+
+      const allowed = exportPrivacySafeFieldAuthorizedBatch({
+        actor: FINANCE_USER,
+        scope: "own",
+        schemaVersion: EXPORT_CURRENT_SCHEMA_VERSION,
+        records,
+        fields: ["id", "customer.ipAddress"],
+        extraRules: [
+          {
+            field: "customer.ipAddress",
+            minScope: "maintainer",
+            requiredPermissions: ["export:finance"],
+            onDenied: "error"
+          }
+        ],
+        strictProjection: true,
+        now: 1_700_000_000_000
+      });
+
+      expect(allowed.ok).toBe(true);
+      if (!allowed.ok) return;
+      expect(allowed.value.records[0]).toEqual({
+        id: "1",
+        customer: { ipAddress: "203.0.113.9" }
+      });
     });
   });
 });

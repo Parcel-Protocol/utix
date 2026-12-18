@@ -34,11 +34,14 @@
  *   stored, and since `x < NaN` is false it disabled the stale-write guard
  *   for that key.
  *
- * Complexity: `get`, `set`, `invalidate` and `getOrLoad` are O(1) — a `Map`
- * keeps insertion order, so re-inserting on access makes its first key the
- * least recently used. `invalidateEntity` is O(k + loads in flight),
- * `sweepExpired(m)` is O(m), and `invalidateWhere`, `clear`, `snapshot`,
- * `inspect` and `evictStale` are O(n). Space is O(maxEntries + loads in flight).
+ * Complexity: `get`, `set`, `invalidate` and `getOrLoad` are O(1) — an intrusive
+ * doubly-linked list indexed by `Map` keeps LRU order at `head`→`tail` and lets
+ * cursor-resumable sweeps/invalidations seek in O(1) without copying all keys.
+ * `invalidateEntity` is O(k_stored + k_inflight) via entity secondary indexes,
+ * `sweepExpired(m)` and `sweepExpiredBounded(m, cursor)` are O(m) time and O(1)
+ * auxiliary space, `invalidateWhereBounded(pred, { maxScan: m })` is O(m) time
+ * and O(k) space (k ≤ m), and `invalidateWhere`, `clear`, `snapshot`, `inspect`
+ * and `evictStale` are O(n). Total space is O(maxEntries + loads in flight).
  */
 
 import { hasPermission } from "@/core/auth/types";
@@ -225,6 +228,20 @@ function requireNonNegativeInteger(name: string, value: number): void {
   }
 }
 
+interface CacheNode<V> {
+  readonly key: string;
+  entry: StoredEntry<V>;
+  prev: CacheNode<V> | null;
+  next: CacheNode<V> | null;
+  live: boolean;
+}
+
+/** Stellar protocol ledger sequence ceiling (unsigned 32-bit integer). */
+export const STELLAR_MAX_LEDGER_SEQUENCE = 0xffff_ffff;
+
+/** Upper bound on cursor-resume bookmarks so auxiliary state stays strictly O(1). */
+const MAX_CURSOR_BOOKMARKS = 64;
+
 /** Default and ceiling for one `sweepExpired` call. */
 export const DEFAULT_SWEEP_SCAN = 100;
 
@@ -235,15 +252,30 @@ export function createBoundedCache<V>(options: BoundedCacheOptions): BoundedCach
   requirePositiveInteger("schemaVersion", schemaVersion);
   const now = options.now ?? (() => Date.now());
 
-  const entries = new Map<string, StoredEntry<V>>();
+  // Intrusive doubly-linked LRU list (`head` = LRU, `tail` = MRU) indexed by key
+  // for O(1) LRU promotion, O(1) eviction, and O(1) cursor-resumable seeks.
+  const nodes = new Map<string, CacheNode<V>>();
+  let head: CacheNode<V> | null = null;
+  let tail: CacheNode<V> | null = null;
+
+  // Bounded bookmarks mapping a deleted cursor key -> next live key to visit,
+  // preventing livelock when the last examined entry in a bounded chunk is removed.
+  const cursorBookmarks = new Map<string, string>();
+  const bookmarkTargets = new Map<string, Set<string>>();
+
+  // Bounded LRU high-water ledger sequence per key evicted by a head-aware read,
+  // preventing out-of-order Horizon/RPC responses from regressing ledger state.
+  const observedLedgerHighWater = new Map<string, number>();
+
   // The promise identity is the load's token: a load may only store its value
   // while it is still the registered load for its key.
   const inflight = new Map<string, Promise<Result<V, string>>>();
   // Secondary index for `invalidateEntity`: source entity id → keys projecting it.
   const bySource = new Map<string, Set<string>>();
-  // The entity a load in flight will project, so `invalidateEntity` can cancel
-  // a load whose key has no stored entry yet. Size ≤ loads in flight.
+  // The entity a load in flight will project, plus reverse index so
+  // `invalidateEntity` cancels entity loads in O(k_inflight) rather than O(all inflight).
   const inflightSource = new Map<string, { readonly run: Promise<unknown>; readonly id: string }>();
+  const inflightBySource = new Map<string, Set<string>>();
   let hits = 0;
   let misses = 0;
   let evictions = 0;
@@ -251,27 +283,138 @@ export function createBoundedCache<V>(options: BoundedCacheOptions): BoundedCach
   let expirations = 0;
   let staleReads = 0;
 
+  function unlinkBookmark(cursorKey: string): void {
+    const targetKey = cursorBookmarks.get(cursorKey);
+    if (targetKey === undefined) return;
+    cursorBookmarks.delete(cursorKey);
+    const reverse = bookmarkTargets.get(targetKey);
+    if (reverse) {
+      reverse.delete(cursorKey);
+      if (reverse.size === 0) bookmarkTargets.delete(targetKey);
+    }
+  }
+
+  function setCursorBookmark(cursorKey: string, targetKey: string): void {
+    unlinkBookmark(cursorKey);
+    if (cursorBookmarks.size >= MAX_CURSOR_BOOKMARKS) {
+      const oldest = cursorBookmarks.keys().next().value as string | undefined;
+      if (oldest !== undefined) unlinkBookmark(oldest);
+    }
+    cursorBookmarks.set(cursorKey, targetKey);
+    let reverse = bookmarkTargets.get(targetKey);
+    if (!reverse) bookmarkTargets.set(targetKey, (reverse = new Set()));
+    reverse.add(cursorKey);
+  }
+
+  function advanceBookmarksTargeting(removedNode: CacheNode<V>): void {
+    const cursors = bookmarkTargets.get(removedNode.key);
+    if (!cursors) return;
+    bookmarkTargets.delete(removedNode.key);
+    const replacementKey = removedNode.next?.key;
+    for (const cursorKey of cursors) {
+      if (replacementKey !== undefined) {
+        cursorBookmarks.set(cursorKey, replacementKey);
+        let reverse = bookmarkTargets.get(replacementKey);
+        if (!reverse) bookmarkTargets.set(replacementKey, (reverse = new Set()));
+        reverse.add(cursorKey);
+      } else {
+        cursorBookmarks.delete(cursorKey);
+      }
+    }
+  }
+
+  function recordLedgerHighWater(key: string, sequence: number): void {
+    const existing = observedLedgerHighWater.get(key);
+    const nextSeq = existing !== undefined ? Math.max(existing, sequence) : sequence;
+    observedLedgerHighWater.delete(key);
+    observedLedgerHighWater.set(key, nextSeq);
+    if (observedLedgerHighWater.size > maxEntries) {
+      const oldest = observedLedgerHighWater.keys().next().value as string | undefined;
+      if (oldest !== undefined) observedLedgerHighWater.delete(oldest);
+    }
+  }
+
+  function clearInflightKey(key: string): void {
+    inflight.delete(key);
+    const link = inflightSource.get(key);
+    if (link) {
+      inflightSource.delete(key);
+      const keys = inflightBySource.get(link.id);
+      keys?.delete(key);
+      if (keys?.size === 0) inflightBySource.delete(link.id);
+    }
+  }
+
+  function appendTail(node: CacheNode<V>): void {
+    node.prev = tail;
+    node.next = null;
+    if (tail) {
+      tail.next = node;
+    } else {
+      head = node;
+    }
+    tail = node;
+  }
+
+  function unlinkNode(node: CacheNode<V>): void {
+    if (node.prev) {
+      node.prev.next = node.next;
+    } else {
+      head = node.next;
+    }
+    if (node.next) {
+      node.next.prev = node.prev;
+    } else {
+      tail = node.prev;
+    }
+    node.prev = null;
+    node.next = null;
+  }
+
+  function moveToTail(node: CacheNode<V>): void {
+    if (node === tail) return;
+    unlinkNode(node);
+    appendTail(node);
+  }
+
   /** Removes a stored entry and its index link. Every removal goes through here. */
   function drop(key: string): boolean {
-    const entry = entries.get(key);
-    if (!entry) return false;
-    entries.delete(key);
-    if (entry.sourceEntityId !== undefined) {
-      const keys = bySource.get(entry.sourceEntityId);
+    const node = nodes.get(key);
+    if (!node) return false;
+    advanceBookmarksTargeting(node);
+    unlinkNode(node);
+    node.live = false;
+    nodes.delete(key);
+    if (node.entry.sourceEntityId !== undefined) {
+      const keys = bySource.get(node.entry.sourceEntityId);
       keys?.delete(key);
-      if (keys?.size === 0) bySource.delete(entry.sourceEntityId);
+      if (keys?.size === 0) bySource.delete(node.entry.sourceEntityId);
     }
     return true;
   }
 
   function store(key: string, entry: StoredEntry<V>): void {
     drop(key);
-    entries.set(key, entry);
+    const node: CacheNode<V> = { key, entry, prev: null, next: null, live: true };
+    nodes.set(key, node);
+    appendTail(node);
     if (entry.sourceEntityId !== undefined) {
       let keys = bySource.get(entry.sourceEntityId);
       if (!keys) bySource.set(entry.sourceEntityId, (keys = new Set()));
       keys.add(key);
     }
+  }
+
+  function resolveStartNode(cursor: string | undefined): CacheNode<V> | null {
+    if (cursor === undefined) return head;
+    const bookmarkedKey = cursorBookmarks.get(cursor);
+    if (bookmarkedKey !== undefined) {
+      unlinkBookmark(cursor);
+      return nodes.get(bookmarkedKey) ?? null;
+    }
+    const direct = nodes.get(cursor);
+    if (direct) return direct.next;
+    return head;
   }
 
   /** Same boundary as `StaleProjectionDetector`: stale once age exceeds the TTL. */
@@ -294,11 +437,12 @@ export function createBoundedCache<V>(options: BoundedCacheOptions): BoundedCach
   function get(key: string, read: CacheReadOptions = {}): Result<V, CacheReadErrorCode> {
     if (read.minLedgerSequence !== undefined) requireNonNegativeInteger("minLedgerSequence", read.minLedgerSequence);
     if (read.maxAgeMs !== undefined) requireNonNegativeInteger("maxAgeMs", read.maxAgeMs);
-    const entry = entries.get(key);
-    if (!entry) {
+    const node = nodes.get(key);
+    if (!node) {
       misses += 1;
       return err("cache_miss");
     }
+    const { entry } = node;
     const at = now();
     if (isExpired(entry, at)) {
       drop(key);
@@ -314,8 +458,9 @@ export function createBoundedCache<V>(options: BoundedCacheOptions): BoundedCach
       }
       if (entry.ledgerSequence < read.minLedgerSequence) {
         // Behind a head the caller has seen: stale for every reader from now on.
+        recordLedgerHighWater(key, read.minLedgerSequence);
         drop(key);
-        inflight.delete(key);
+        clearInflightKey(key);
         misses += 1;
         staleReads += 1;
         invalidations += 1;
@@ -327,9 +472,8 @@ export function createBoundedCache<V>(options: BoundedCacheOptions): BoundedCach
       staleReads += 1;
       return err("cache_stale");
     }
-    // Re-insert so the Map's first key stays the least recently used.
-    entries.delete(key);
-    entries.set(key, entry);
+    // Promote accessed node to MRU tail in O(1).
+    moveToTail(node);
     hits += 1;
     return ok(entry.value);
   }
@@ -340,7 +484,7 @@ export function createBoundedCache<V>(options: BoundedCacheOptions): BoundedCach
     // Likewise a NaN ledger sequence would disable the stale-write guard below for this key (#359).
     if (write.ledgerSequence !== undefined) requireNonNegativeInteger("ledgerSequence", write.ledgerSequence);
     const at = now();
-    const current = entries.get(key);
+    const current = nodes.get(key)?.entry;
     if (
       current &&
       !isExpired(current, at) &&
@@ -349,6 +493,15 @@ export function createBoundedCache<V>(options: BoundedCacheOptions): BoundedCach
       write.ledgerSequence < current.ledgerSequence
     ) {
       return err("cache_stale_write");
+    }
+    if (write.ledgerSequence !== undefined) {
+      const highWater = observedLedgerHighWater.get(key);
+      if (highWater !== undefined) {
+        if (write.ledgerSequence < highWater) {
+          return err("cache_stale_write");
+        }
+        observedLedgerHighWater.delete(key);
+      }
     }
 
     store(key, {
@@ -359,8 +512,8 @@ export function createBoundedCache<V>(options: BoundedCacheOptions): BoundedCach
       ledgerSequence: write.ledgerSequence,
       sourceEntityId: write.sourceEntityId
     });
-    if (entries.size > maxEntries) {
-      drop(entries.keys().next().value as string);
+    if (nodes.size > maxEntries && head) {
+      drop(head.key);
       evictions += 1;
     }
     return ok(true);
@@ -394,16 +547,28 @@ export function createBoundedCache<V>(options: BoundedCacheOptions): BoundedCach
         return stored.ok ? loaded : stored;
       })
       .finally(() => {
-        if (inflight.get(key) === run) inflight.delete(key);
-        if (inflightSource.get(key)?.run === run) inflightSource.delete(key);
+        if (inflight.get(key) === run) {
+          clearInflightKey(key);
+        } else if (inflightSource.get(key)?.run === run) {
+          const link = inflightSource.get(key)!;
+          inflightSource.delete(key);
+          const keys = inflightBySource.get(link.id);
+          keys?.delete(key);
+          if (keys?.size === 0) inflightBySource.delete(link.id);
+        }
       });
     inflight.set(key, run);
-    if (write.sourceEntityId !== undefined) inflightSource.set(key, { run, id: write.sourceEntityId });
+    if (write.sourceEntityId !== undefined) {
+      inflightSource.set(key, { run, id: write.sourceEntityId });
+      let keys = inflightBySource.get(write.sourceEntityId);
+      if (!keys) inflightBySource.set(write.sourceEntityId, (keys = new Set()));
+      keys.add(key);
+    }
     return run.then(ensureFresh);
   }
 
   function invalidate(key: string): boolean {
-    inflight.delete(key);
+    clearInflightKey(key);
     const removed = drop(key);
     if (removed) invalidations += 1;
     return removed;
@@ -411,12 +576,15 @@ export function createBoundedCache<V>(options: BoundedCacheOptions): BoundedCach
 
   function invalidateWhere(predicate: (entry: CacheEntry<V>) => boolean): number {
     let removed = 0;
-    // Deleting the current key while iterating a Map is safe; snapshot keys anyway
-    // so a predicate that touches the cache cannot change what is visited.
-    for (const [key, entry] of Array.from(entries)) {
+    // Snapshot live entries so a predicate that touches the cache cannot alter traversal.
+    const items: Array<readonly [string, StoredEntry<V>]> = [];
+    for (let cursor = head; cursor !== null; cursor = cursor.next) {
+      items.push([cursor.key, cursor.entry]);
+    }
+    for (const [key, entry] of items) {
       if (predicate(toCacheEntry(key, entry))) {
         drop(key);
-        inflight.delete(key);
+        clearInflightKey(key);
         removed += 1;
       }
     }
@@ -425,16 +593,22 @@ export function createBoundedCache<V>(options: BoundedCacheOptions): BoundedCach
   }
 
   function invalidateEntity(sourceEntityId: string): number {
-    for (const [key, link] of Array.from(inflightSource)) {
-      if (link.id !== sourceEntityId) continue;
-      if (inflight.get(key) === link.run) inflight.delete(key);
-      inflightSource.delete(key);
+    const pendingKeys = inflightBySource.get(sourceEntityId);
+    if (pendingKeys) {
+      for (const key of Array.from(pendingKeys)) {
+        const link = inflightSource.get(key);
+        if (link && inflight.get(key) === link.run) {
+          inflight.delete(key);
+        }
+        inflightSource.delete(key);
+      }
+      inflightBySource.delete(sourceEntityId);
     }
     const keys = bySource.get(sourceEntityId);
     if (!keys) return 0;
     let removed = 0;
     for (const key of Array.from(keys)) {
-      inflight.delete(key);
+      clearInflightKey(key);
       if (drop(key)) removed += 1;
     }
     invalidations += removed;
@@ -445,17 +619,20 @@ export function createBoundedCache<V>(options: BoundedCacheOptions): BoundedCach
     requirePositiveInteger("maxScan", maxScan);
     const at = now();
     let examined = 0;
-    const expired: string[] = [];
-    // The Map's first keys are the least recently used, the likeliest to have
-    // expired. Stop after `maxScan` so the cost is O(maxScan), not O(n).
-    for (const [key, entry] of entries) {
-      if (examined >= maxScan) break;
+    let removed = 0;
+    // Walk from LRU head directly in O(maxScan) time and O(1) auxiliary space.
+    let current = head;
+    while (current !== null && examined < maxScan) {
+      const next = current.next;
       examined += 1;
-      if (isExpired(entry, at)) expired.push(key);
+      if (isExpired(current.entry, at)) {
+        drop(current.key);
+        removed += 1;
+      }
+      current = next;
     }
-    for (const key of expired) drop(key);
-    expirations += expired.length;
-    return { examined, removed: expired.length };
+    expirations += removed;
+    return { examined, removed };
   }
 
   function sweepExpiredBounded(
@@ -464,34 +641,32 @@ export function createBoundedCache<V>(options: BoundedCacheOptions): BoundedCach
   ): BoundedSweepResult {
     requirePositiveInteger("maxScan", maxScan);
     const at = now();
-    const allKeys = Array.from(entries.keys());
-    let startIdx = 0;
-    if (cursor !== undefined) {
-      const idx = allKeys.indexOf(cursor);
-      if (idx !== -1) startIdx = idx + 1;
-    }
-
+    let current = resolveStartNode(cursor);
     let examined = 0;
+    let removed = 0;
     let lastVisitedKey: string | undefined;
-    const expired: string[] = [];
 
-    for (let i = startIdx; i < allKeys.length && examined < maxScan; i++) {
-      const key = allKeys[i];
-      lastVisitedKey = key;
+    while (current !== null && examined < maxScan) {
+      const next = current.next;
+      lastVisitedKey = current.key;
       examined += 1;
-      const entry = entries.get(key);
-      if (entry && isExpired(entry, at)) {
-        expired.push(key);
+      if (isExpired(current.entry, at)) {
+        drop(current.key);
+        removed += 1;
       }
+      current = next;
     }
 
-    for (const key of expired) drop(key);
-    expirations += expired.length;
-    const endIdx = startIdx + examined;
-    const hasMore = endIdx < allKeys.length && lastVisitedKey !== undefined;
+    expirations += removed;
+    const hasMore = current !== null && lastVisitedKey !== undefined;
+    if (hasMore && lastVisitedKey !== undefined && current !== null) {
+      // Bookmark unconditionally so neither deletion nor LRU promotion of
+      // `lastVisitedKey` between chunks can skip or restart traversal.
+      setCursorBookmark(lastVisitedKey, current.key);
+    }
     return {
       examined,
-      removed: expired.length,
+      removed,
       nextCursor: hasMore ? lastVisitedKey : undefined,
       hasMore
     };
@@ -503,32 +678,32 @@ export function createBoundedCache<V>(options: BoundedCacheOptions): BoundedCach
   ): BoundedInvalidationResult {
     const maxScan = options.maxScan ?? DEFAULT_SWEEP_SCAN;
     requirePositiveInteger("maxScan", maxScan);
-    const allKeys = Array.from(entries.keys());
-    let startIdx = 0;
-    if (options.cursor !== undefined) {
-      const idx = allKeys.indexOf(options.cursor);
-      if (idx !== -1) startIdx = idx + 1;
-    }
-
+    let current = resolveStartNode(options.cursor);
     let examined = 0;
     let lastVisitedKey: string | undefined;
     const invalidatedKeys: string[] = [];
 
-    for (let i = startIdx; i < allKeys.length && examined < maxScan; i++) {
-      const key = allKeys[i];
+    while (current !== null && examined < maxScan) {
+      const next = current.next;
+      const key = current.key;
+      const entry = current.entry;
       lastVisitedKey = key;
       examined += 1;
-      const entry = entries.get(key);
-      if (entry && predicate(toCacheEntry(key, entry))) {
-        drop(key);
-        inflight.delete(key);
-        invalidatedKeys.push(key);
+      if (predicate(toCacheEntry(key, entry))) {
+        if (drop(key)) {
+          invalidatedKeys.push(key);
+        }
+        clearInflightKey(key);
       }
+      // If the predicate mutated the cache and removed `next`, advance safely.
+      current = next !== null && next.live ? next : current.live ? current.next : null;
     }
 
     invalidations += invalidatedKeys.length;
-    const endIdx = startIdx + examined;
-    const hasMore = endIdx < allKeys.length && lastVisitedKey !== undefined;
+    const hasMore = current !== null && lastVisitedKey !== undefined;
+    if (hasMore && lastVisitedKey !== undefined && current !== null) {
+      setCursorBookmark(lastVisitedKey, current.key);
+    }
     return {
       examined,
       removed: invalidatedKeys.length,
@@ -563,7 +738,8 @@ export function createBoundedCache<V>(options: BoundedCacheOptions): BoundedCach
       !Array.isArray(request.keys) ||
       request.keys.length === 0 ||
       request.keys.length > maxKeys ||
-      !request.reason?.trim()
+      !request.reason?.trim() ||
+      request.keys.some((k) => typeof k !== "string" || k.trim().length === 0)
     ) {
       return err("cache_invalid_bound");
     }
@@ -573,12 +749,15 @@ export function createBoundedCache<V>(options: BoundedCacheOptions): BoundedCach
     const invalidatedKeys: string[] = [];
 
     for (const key of uniqueKeys) {
-      const entry = entries.get(key);
-      if (!entry) continue;
+      if (!request.dryRun) {
+        // Cancel any in-flight load for this key even when no stored entry exists yet.
+        clearInflightKey(key);
+      }
+      const node = nodes.get(key);
+      if (!node) continue;
       invalidatedKeys.push(key);
       if (!request.dryRun) {
-        captured.set(key, entry);
-        inflight.delete(key);
+        captured.set(key, node.entry);
         drop(key);
       }
     }
@@ -608,7 +787,15 @@ export function createBoundedCache<V>(options: BoundedCacheOptions): BoundedCach
       let restored = 0;
       for (const [key, entry] of captured) {
         if (isExpired(entry, restoreAt)) continue;
-        const current = entries.get(key);
+        const highWater = observedLedgerHighWater.get(key);
+        if (
+          highWater !== undefined &&
+          entry.ledgerSequence !== undefined &&
+          entry.ledgerSequence < highWater
+        ) {
+          continue;
+        }
+        const current = nodes.get(key)?.entry;
         if (
           current &&
           current.ledgerSequence !== undefined &&
@@ -619,14 +806,21 @@ export function createBoundedCache<V>(options: BoundedCacheOptions): BoundedCach
         }
         if (!current) {
           store(key, entry);
-          if (entries.size > maxEntries) {
-            drop(entries.keys().next().value as string);
+          if (nodes.size > maxEntries && head) {
+            drop(head.key);
             evictions += 1;
           }
           restored += 1;
         }
       }
       captured.clear();
+      emitTelemetry({
+        op: "cache.batch_rollback",
+        actorType: "user",
+        result: "success",
+        correlationId,
+        payload: { cache: name, role: auth.role, restored }
+      });
       return restored;
     };
 
@@ -667,7 +861,7 @@ export function createBoundedCache<V>(options: BoundedCacheOptions): BoundedCach
     const report = inspect(context);
     const evicted: string[] = [];
     for (const finding of report.findings) {
-      inflight.delete(finding.targetKey);
+      clearInflightKey(finding.targetKey);
       if (drop(finding.targetKey)) evicted.push(finding.targetKey);
     }
     invalidations += evicted.length;
@@ -702,11 +896,17 @@ export function createBoundedCache<V>(options: BoundedCacheOptions): BoundedCach
       return err("cache_unauthorized");
     }
 
-    const removed = entries.size;
-    entries.clear();
+    const removed = nodes.size;
+    nodes.clear();
+    head = null;
+    tail = null;
+    cursorBookmarks.clear();
+    bookmarkTargets.clear();
+    observedLedgerHighWater.clear();
     bySource.clear();
     inflight.clear();
     inflightSource.clear();
+    inflightBySource.clear();
     invalidations += removed;
     emitTelemetry({
       op: "cache.flushed",
@@ -719,11 +919,15 @@ export function createBoundedCache<V>(options: BoundedCacheOptions): BoundedCach
   }
 
   function snapshot(): CacheEntry<V>[] {
-    return Array.from(entries, ([key, entry]) => toCacheEntry(key, entry));
+    const result: CacheEntry<V>[] = [];
+    for (let cursor = head; cursor !== null; cursor = cursor.next) {
+      result.push(toCacheEntry(cursor.key, cursor.entry));
+    }
+    return result;
   }
 
   function stats(): CacheStats {
-    return { size: entries.size, hits, misses, evictions, invalidations, expirations, staleReads };
+    return { size: nodes.size, hits, misses, evictions, invalidations, expirations, staleReads };
   }
 
   return {

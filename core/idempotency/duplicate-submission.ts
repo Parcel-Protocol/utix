@@ -420,6 +420,7 @@ export interface MixedActorRaceReport<T> {
   readonly unauthorizedRejected: number;
   readonly authorizedExecutions: number;
   readonly authorizedReplays: number;
+  readonly authorizedInFlight: number;
   readonly value?: T;
 }
 
@@ -439,7 +440,13 @@ export async function runMixedActorRaceScenario<T>(input: {
   let unauthorizedRejected = 0;
   let authorizedExecutions = 0;
   let authorizedReplays = 0;
+  let authorizedInFlight = 0;
   let value: T | undefined;
+
+  let releaseExecution!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseExecution = resolve;
+  });
 
   const unauthTasks = input.unauthorizedActors.map(async (actor) => {
     const auth = authorizeSubmission(actor);
@@ -457,21 +464,31 @@ export async function runMixedActorRaceScenario<T>(input: {
 
   const authTasks = Array.from({ length: 2 }, async () => {
     const auth = authorizeSubmission(input.authorizedActor);
-    if (!auth.ok) return;
+    if (!auth.ok) {
+      unauthorizedRejected += 1;
+      return;
+    }
     const res = await withIdempotency<T>(input.store, {
       key: input.key,
       operation: input.operation,
       request: input.request,
       run: async () => {
         authorizedExecutions += 1;
+        await gate;
         return input.run();
       }
     });
     if (res.ok) {
       if (res.value.replayed) authorizedReplays += 1;
       if (value === undefined) value = res.value.value;
+    } else if (res.code === "idempotency_in_flight") {
+      authorizedInFlight += 1;
     }
   });
+
+  // Allow all callers (unauthorized + contending authorized) to interleave before releasing.
+  await Promise.resolve();
+  releaseExecution();
 
   await Promise.all([...unauthTasks, ...authTasks]);
 
@@ -479,6 +496,295 @@ export async function runMixedActorRaceScenario<T>(input: {
     unauthorizedRejected,
     authorizedExecutions,
     authorizedReplays,
+    authorizedInFlight,
     ...(value === undefined ? {} : { value })
+  };
+}
+
+export interface CrossOperationConflictRequest<T> {
+  readonly store: IdempotencyStore;
+  readonly key: string;
+  readonly primaryOperation: string;
+  readonly conflictingOperation: string;
+  readonly request?: unknown;
+  readonly actor: SubmissionActor;
+  readonly run: () => Result<T, string> | Promise<Result<T, string>>;
+  readonly conflictAttempts?: number;
+}
+
+export interface CrossOperationConflictReport<T> {
+  readonly authorized: boolean;
+  readonly executions: number;
+  readonly conflicts: number;
+  readonly failures: readonly string[];
+  readonly value?: T;
+}
+
+/**
+ * Races concurrent submissions that reuse the same idempotency key across
+ * distinct operations with identical payloads. Proves cross-operation collisions
+ * are rejected with `idempotency_key_conflict` while the primary executes once.
+ * Complexity: O(C * P) time for C attempts and payload size P, O(C) space.
+ */
+export async function runCrossOperationConflictScenario<T>(
+  input: CrossOperationConflictRequest<T>
+): Promise<CrossOperationConflictReport<T>> {
+  const auth = authorizeSubmission(input.actor);
+  if (!auth.ok) {
+    return {
+      authorized: false,
+      executions: 0,
+      conflicts: 0,
+      failures: [auth.code]
+    };
+  }
+
+  const conflictAttempts = Math.max(1, Math.min(32, Math.floor(input.conflictAttempts ?? 3)));
+  let executions = 0;
+  let conflicts = 0;
+  const failures: string[] = [];
+  let value: T | undefined;
+
+  let releasePrimary!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releasePrimary = resolve;
+  });
+
+  const primaryPromise = withIdempotency<T>(input.store, {
+    key: input.key,
+    operation: input.primaryOperation,
+    request: input.request,
+    run: async () => {
+      executions += 1;
+      await gate;
+      return input.run();
+    }
+  });
+
+  const conflictPromises = Array.from({ length: conflictAttempts }, () =>
+    withIdempotency<T>(input.store, {
+      key: input.key,
+      operation: input.conflictingOperation,
+      request: input.request,
+      run: async () => {
+        executions += 1;
+        return input.run();
+      }
+    })
+  );
+
+  await Promise.resolve();
+  releasePrimary();
+
+  const [primaryOutcome, ...conflictOutcomes] = await Promise.all([
+    primaryPromise,
+    ...conflictPromises
+  ]);
+
+  if (primaryOutcome.ok) {
+    value = primaryOutcome.value.value;
+  } else {
+    failures.push(primaryOutcome.code);
+  }
+
+  for (const outcome of conflictOutcomes) {
+    if (!outcome.ok && outcome.code === "idempotency_key_conflict") {
+      conflicts += 1;
+    } else if (!outcome.ok) {
+      failures.push(outcome.code);
+    }
+  }
+
+  return {
+    authorized: true,
+    executions,
+    conflicts,
+    failures,
+    ...(value === undefined ? {} : { value })
+  };
+}
+
+export interface AbandonAndRetryRequest<T> {
+  readonly store: IdempotencyStore;
+  readonly key: string;
+  readonly operation: string;
+  readonly request?: unknown;
+  readonly actor: SubmissionActor;
+  readonly retryConcurrency?: number;
+  readonly run: () => Result<T, string> | Promise<Result<T, string>>;
+}
+
+export interface AbandonAndRetryReport<T> {
+  readonly authorized: boolean;
+  readonly abandoned: boolean;
+  readonly retry: DuplicateSubmissionReport<T>;
+  readonly recovered: boolean;
+}
+
+/**
+ * Covers pre-commit rollback/recovery: when an in-flight claim fails before any
+ * external side effect (e.g., Stellar sequence-number fetch failure or Soroban RPC
+ * TRY_AGAIN_LATER preflight), `store.abandon(key)` audibly releases the claim so a
+ * concurrent retry wave on the same key executes exactly once.
+ */
+export async function runAbandonAndRetryScenario<T>(
+  input: AbandonAndRetryRequest<T>
+): Promise<AbandonAndRetryReport<T>> {
+  const auth = authorizeSubmission(input.actor);
+  const attempts = boundedConcurrency(input.retryConcurrency);
+  if (!auth.ok) {
+    return {
+      authorized: false,
+      abandoned: false,
+      retry: {
+        authorized: false,
+        attempts,
+        executions: 0,
+        replays: 0,
+        inFlight: 0,
+        conflicts: 0,
+        failures: [auth.code]
+      },
+      recovered: false
+    };
+  }
+
+  const claimed = input.store.begin<T>({
+    key: input.key,
+    operation: input.operation,
+    request: input.request
+  });
+  const abandoned = claimed.ok && !claimed.value.replay && input.store.abandon(input.key).ok;
+
+  const retry = await runDuplicateSubmissionScenario<T>({
+    store: input.store,
+    key: input.key,
+    operation: input.operation,
+    request: input.request,
+    actor: input.actor,
+    concurrency: attempts,
+    run: input.run
+  });
+
+  return {
+    authorized: true,
+    abandoned,
+    retry,
+    recovered: abandoned && retry.executions === 1 && retry.failures.length === 0
+  };
+}
+
+export interface ConcurrentExpiryRaceRequest<T> {
+  readonly store: IdempotencyStore;
+  readonly key: string;
+  readonly freshKey: string;
+  readonly operation: string;
+  readonly request?: unknown;
+  readonly actor: SubmissionActor;
+  readonly advancePastExpiry: () => void;
+  readonly expiredConcurrency?: number;
+  readonly run: () => Result<T, string> | Promise<Result<T, string>>;
+}
+
+export interface ConcurrentExpiryRaceReport<T> {
+  readonly authorized: boolean;
+  readonly initialExecutions: number;
+  readonly expiredRejections: number;
+  readonly expiredExecutions: number;
+  readonly recoveryExecutions: number;
+  readonly recovered: boolean;
+  readonly value?: T;
+}
+
+/**
+ * Exercises concurrent late retries arriving after a key's TTL expires.
+ * Verifies every late caller receives `idempotency_key_expired` with zero silent
+ * re-executions, and that recovery on a fresh key executes exactly once.
+ */
+export async function runConcurrentExpiryRaceScenario<T>(
+  input: ConcurrentExpiryRaceRequest<T>
+): Promise<ConcurrentExpiryRaceReport<T>> {
+  const auth = authorizeSubmission(input.actor);
+  if (!auth.ok) {
+    return {
+      authorized: false,
+      initialExecutions: 0,
+      expiredRejections: 0,
+      expiredExecutions: 0,
+      recoveryExecutions: 0,
+      recovered: false
+    };
+  }
+
+  let initialExecutions = 0;
+  let expiredExecutions = 0;
+  let recoveryExecutions = 0;
+
+  const initial = await withIdempotency<T>(input.store, {
+    key: input.key,
+    operation: input.operation,
+    request: input.request,
+    run: async () => {
+      initialExecutions += 1;
+      return input.run();
+    }
+  });
+  if (!initial.ok) {
+    return {
+      authorized: true,
+      initialExecutions,
+      expiredRejections: 0,
+      expiredExecutions: 0,
+      recoveryExecutions: 0,
+      recovered: false
+    };
+  }
+
+  input.advancePastExpiry();
+
+  const expiredWave = boundedConcurrency(input.expiredConcurrency);
+  const expiredOutcomes = await Promise.all(
+    Array.from({ length: expiredWave }, () =>
+      withIdempotency<T>(input.store, {
+        key: input.key,
+        operation: input.operation,
+        request: input.request,
+        run: async () => {
+          expiredExecutions += 1;
+          return input.run();
+        }
+      })
+    )
+  );
+
+  let expiredRejections = 0;
+  for (const outcome of expiredOutcomes) {
+    if (!outcome.ok && outcome.code === "idempotency_key_expired") {
+      expiredRejections += 1;
+    }
+  }
+
+  const recovery = await withIdempotency<T>(input.store, {
+    key: input.freshKey,
+    operation: input.operation,
+    request: input.request,
+    run: async () => {
+      recoveryExecutions += 1;
+      return input.run();
+    }
+  });
+
+  return {
+    authorized: true,
+    initialExecutions,
+    expiredRejections,
+    expiredExecutions,
+    recoveryExecutions,
+    recovered:
+      expiredRejections === expiredWave &&
+      expiredExecutions === 0 &&
+      recovery.ok &&
+      recoveryExecutions === 1,
+    ...(recovery.ok ? { value: recovery.value.value } : {})
   };
 }
