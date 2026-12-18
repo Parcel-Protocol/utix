@@ -24,7 +24,7 @@ import {
 
 function checkAuthorization(options: DiagnosticsOptions): DiagnosticsAuthorizationOutcome {
   const actor = options.actor;
-  if (!actor || !actor.id) {
+  if (!actor || typeof actor.id !== "string" || actor.id.trim().length === 0) {
     return { allowed: false, reason: "missing_actor" };
   }
   const permissions = actor.permissions ?? [];
@@ -63,6 +63,17 @@ export async function runDiagnostics(
   }
   const report = await runContributorDiagnostics(options);
   return { ...report, authorization: auth };
+}
+
+/**
+ * Runs the full authorized contributor setup diagnostics suite (#571),
+ * including workspace setup prerequisites alongside runtime, env, dependency,
+ * registry, and boundary checks.
+ */
+export async function runContributorSetupDiagnostics(
+  options: DiagnosticsOptions = {}
+): Promise<ContributorDiagnosticsReport> {
+  return runDiagnostics({ ...options, includeSetupChecks: true });
 }
 
 /** CLI entry point: run diagnostics and print a formatted report. */

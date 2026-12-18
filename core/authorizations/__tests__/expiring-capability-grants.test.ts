@@ -217,5 +217,70 @@ describe("expiring capability grants for sensitive actions (#434)", () => {
       const grant = store.get(issueRes.value.id);
       expect(grant?.remainingUses).toBe(0);
     });
+    it("keeps the grant usable when every retry fails (#494)", async () => {
+      const store = createMemoryCapabilityStore();
+      const issueRes = issueCapabilityGrant(store, {
+        grantor: maintainer.id,
+        grantee: granteeUser,
+        capability: sensitiveAction,
+        ttlMs: 60_000,
+        maxUses: 1,
+        actorRole: maintainer.role
+      });
+      if (!issueRes.ok) throw new Error("issue failed");
+
+      let runs = 0;
+      const result = await executeWithCapability(
+        store,
+        { id: issueRes.value.id, grantee: granteeUser, capability: sensitiveAction },
+        async () => {
+          runs++;
+          throw new Error("downstream unavailable");
+        },
+        { maxRetries: 2 }
+      );
+
+      expect(result.ok).toBe(false);
+      expect(runs).toBe(3);
+      expect(store.get(issueRes.value.id)?.remainingUses).toBe(1);
+    });
+  });
+
+  describe("authorization path (#494)", () => {
+    it("never runs the action for a different grantee or capability", async () => {
+      const store = createMemoryCapabilityStore();
+      const issueRes = issueCapabilityGrant(store, {
+        grantor: maintainer.id,
+        grantee: granteeUser,
+        capability: sensitiveAction,
+        ttlMs: 60_000,
+        maxUses: 1,
+        actorRole: maintainer.role
+      });
+      if (!issueRes.ok) throw new Error("issue failed");
+
+      let runs = 0;
+      const action = async () => {
+        runs++;
+        return true;
+      };
+      const wrongUser = await executeWithCapability(
+        store,
+        { id: issueRes.value.id, grantee: "intruder", capability: sensitiveAction },
+        action
+      );
+      const wrongCap = await executeWithCapability(
+        store,
+        { id: issueRes.value.id, grantee: granteeUser, capability: "admin:other" },
+        action
+      );
+
+      expect(wrongUser.ok).toBe(false);
+      if (!wrongUser.ok) expect(wrongUser.code).toBe("capability_unauthorized");
+      expect(wrongCap.ok).toBe(false);
+      if (!wrongCap.ok) expect(wrongCap.code).toBe("capability_unauthorized");
+      expect(runs).toBe(0);
+      expect(store.get(issueRes.value.id)?.remainingUses).toBe(1);
+    });
   });
 });

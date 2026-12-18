@@ -2,6 +2,7 @@ import type { DomainState } from "@/core/invariants/types";
 import type { TransferTicketParams } from "@/core/invariants/mutations";
 import type {
   ExplainableRiskAssessment,
+  RiskDecisionBasis,
   RiskExplainerActor,
   RiskSignal,
   RiskSignalExplanation,
@@ -45,37 +46,104 @@ export function sameTransfer(a: TransferTicketParams, b: TransferTicketParams): 
     a.protocolFeeStroops === b.protocolFeeStroops && a.sellerProceedsStroops === b.sellerProceedsStroops;
 }
 
+/**
+ * Assesses transfer risk in O(T + A + D log D) time and O(D) auxiliary space,
+ * where T = |state.transfers|, A = |attempts|, and D <= A is the count of
+ * fresh actor attempts carrying a deviceId (single pass over transfers and
+ * single pass over attempts, avoiding intermediate O(T + A) filtered arrays).
+ */
 export function assessTransferRisk(state: DomainState, request: TransferTicketParams, context: TransferRiskContext = {}): TransferRiskAssessment {
   if (!validRiskContext(context)) return { disposition: "block", score: 0, signals: [], code: "invalid_risk_context" };
-  const now = context.now ?? Date.now(), policy = context.policy ?? DEFAULT_TRANSFER_RISK_POLICY;
+  const now = context.now ?? Date.now();
+  const policy = context.policy ?? DEFAULT_TRANSFER_RISK_POLICY;
   const ticket = state.tickets.get(request.ticketId);
   if (!ticket) return { disposition: "block", score: 0, signals: [], code: "transfer_blocked" };
+
   const attempts = state.transferRisk?.attempts ?? [];
-  const existing = attempts.find((attempt) => attempt.id === request.id || attempt.request.nonce === request.nonce);
-  if (existing && (!sameTransfer(existing.request, request) || existing.ticketVersion !== ticket.nonce)) {
-    return { disposition: "block", score: 0, signals: [], code: "transfer_blocked" };
-  }
   const fresh = (time: number, window: number) => time <= now && now - time <= window;
-  const ticketTransfers = state.transfers.filter((transfer) => transfer.ticketId === ticket.id);
-  const actorAttempts = attempts.filter((attempt) => attempt.request.fromAddress === request.fromAddress);
-  const devices = actorAttempts.filter((attempt) => fresh(attempt.submittedAt, policy.deviceWindowMs)).sort((left, right) => left.submittedAt - right.submittedAt).map((attempt) => attempt.deviceId).filter((device): device is string => device !== undefined);
-  if (context.deviceId) devices.push(context.deviceId);
+
+  // Single O(A) pass over attempts
+  const freshActorDevices: Array<{ submittedAt: number; deviceId: string }> = [];
+  let recentActorAttempts = 0;
+  let hasActiveRejected = false;
+  let hasActiveBlocked = false;
+  let hasActiveReviewOrApproved = false;
+  let hasExactApproved = false;
+
+  for (let i = 0; i < attempts.length; i += 1) {
+    const attempt = attempts[i];
+
+    // Idempotency & version-binding guard
+    if (attempt.id === request.id || attempt.request.nonce === request.nonce) {
+      if (!sameTransfer(attempt.request, request) || attempt.ticketVersion !== ticket.nonce) {
+        return { disposition: "block", score: 0, signals: [], code: "transfer_blocked" };
+      }
+    }
+
+    if (attempt.request.fromAddress === request.fromAddress) {
+      if (attempt.deviceId !== undefined && fresh(attempt.submittedAt, policy.deviceWindowMs)) {
+        freshActorDevices.push({ submittedAt: attempt.submittedAt, deviceId: attempt.deviceId });
+      }
+      if (fresh(attempt.submittedAt, policy.retryWindowMs)) {
+        recentActorAttempts += 1;
+      }
+    }
+
+    // Decisions reserve a particular ownership version: changing nonce/recipient/ID cannot bypass review.
+    if (attempt.request.ticketId === ticket.id && attempt.ticketVersion === ticket.nonce) {
+      if (attempt.status === "rejected") hasActiveRejected = true;
+      else if (attempt.status === "blocked") hasActiveBlocked = true;
+      else if (attempt.status === "approved") {
+        hasActiveReviewOrApproved = true;
+        if (sameTransfer(attempt.request, request)) hasExactApproved = true;
+      } else if (attempt.status === "review_required") {
+        hasActiveReviewOrApproved = true;
+      }
+    }
+  }
+
+  // Single O(T) pass over historical transfers
+  let hasRapidResale = false;
+  let recentRecipientTransfers = 0;
+  for (let i = 0; i < state.transfers.length; i += 1) {
+    const transfer = state.transfers[i];
+    if (!hasRapidResale && transfer.ticketId === ticket.id && fresh(transfer.timestamp, policy.rapidResaleMs)) {
+      hasRapidResale = true;
+    }
+    if (transfer.toAddress === request.toAddress && fresh(transfer.timestamp, policy.recipientWindowMs)) {
+      recentRecipientTransfers += 1;
+    }
+  }
+
+  // O(D log D) sort only over fresh actor device events
+  freshActorDevices.sort((left, right) => left.submittedAt - right.submittedAt);
   let changes = 0;
-  for (let index = 1; index < devices.length; index++) if (devices[index] !== devices[index - 1]) changes++;
+  let previousDevice: string | undefined;
+  for (let i = 0; i < freshActorDevices.length; i += 1) {
+    const currentDevice = freshActorDevices[i].deviceId;
+    if (previousDevice !== undefined && currentDevice !== previousDevice) changes += 1;
+    previousDevice = currentDevice;
+  }
+  if (context.deviceId !== undefined) {
+    if (previousDevice !== undefined && context.deviceId !== previousDevice) changes += 1;
+  }
+
   const signals: RiskSignal[] = [];
-  if (ticketTransfers.some((transfer) => fresh(transfer.timestamp, policy.rapidResaleMs))) signals.push("rapid_resale");
+  if (hasRapidResale) signals.push("rapid_resale");
   if (changes >= policy.maxDeviceChanges) signals.push("device_changes");
-  if (state.transfers.filter((transfer) => transfer.toAddress === request.toAddress && fresh(transfer.timestamp, policy.recipientWindowMs)).length >= policy.maxRecipientTransfers) signals.push("recipient_pattern");
+  if (recentRecipientTransfers >= policy.maxRecipientTransfers) signals.push("recipient_pattern");
   if (ticket.validUntil >= now && ticket.validUntil - now <= policy.lateTransferMs) signals.push("unusual_timing");
-  if (actorAttempts.filter((attempt) => fresh(attempt.submittedAt, policy.retryWindowMs)).length >= policy.maxAttempts) signals.push("repeated_attempts");
-  const score = signals.reduce((total, signal) => total + policy.weights[signal], 0);
-  // Decisions reserve a particular ownership version: changing nonce/recipient/ID cannot bypass review.
-  const active = attempts.filter((attempt) => attempt.request.ticketId === ticket.id && attempt.ticketVersion === ticket.nonce);
-  if (active.some((attempt) => attempt.status === "rejected")) return { disposition: "block", score, signals, code: "transfer_rejected" };
-  if (active.some((attempt) => attempt.status === "blocked") || score >= policy.blockScore) return { disposition: "block", score, signals, code: "transfer_blocked" };
-  const approved = active.find((attempt) => attempt.status === "approved" && sameTransfer(attempt.request, request));
-  if (approved) return { disposition: "allow", score, signals, code: "transfer_approved" };
-  if (active.some((attempt) => attempt.status === "review_required" || attempt.status === "approved") || score >= policy.reviewScore) return { disposition: "review", score, signals, code: "transfer_review_required" };
+  if (recentActorAttempts >= policy.maxAttempts) signals.push("repeated_attempts");
+
+  let score = 0;
+  for (let i = 0; i < signals.length; i += 1) {
+    score += policy.weights[signals[i]];
+  }
+
+  if (hasActiveRejected) return { disposition: "block", score, signals, code: "transfer_rejected" };
+  if (hasActiveBlocked || score >= policy.blockScore) return { disposition: "block", score, signals, code: "transfer_blocked" };
+  if (hasExactApproved) return { disposition: "allow", score, signals, code: "transfer_approved" };
+  if (hasActiveReviewOrApproved || score >= policy.reviewScore) return { disposition: "review", score, signals, code: "transfer_review_required" };
   return { disposition: "allow", score, signals, code: "transfer_completed" };
 }
 
@@ -93,15 +161,30 @@ const DISPOSITION_SUMMARIES: Record<TransferRiskAssessment["disposition"], strin
   block: "Risk score meets or exceeds the block threshold, or a prior rejection/block is active; transfer is blocked."
 };
 
+function inferDecisionBasis(
+  assessment: TransferRiskAssessment,
+  policy: TransferRiskPolicy
+): RiskDecisionBasis {
+  if (assessment.code === "invalid_risk_context") return "invalid_context";
+  if (assessment.code === "transfer_approved") return "approved_override";
+  if (
+    assessment.code === "transfer_rejected" ||
+    (assessment.disposition === "block" && assessment.score < policy.blockScore) ||
+    (assessment.disposition === "review" && assessment.score < policy.reviewScore)
+  ) {
+    return "prior_decision";
+  }
+  return "score_threshold";
+}
+
 /**
- * Produces an explainable risk assessment for high-impact actions (#417).
+ * Produces an explainable risk assessment for high-impact actions (#417, #572).
  *
  * Takes a base `TransferRiskAssessment` and the policy used to compute it, and
- * returns a per-signal breakdown with weights, human-readable descriptions,
- * and a summary of the decision rationale.
+ * returns a deterministic weight-ordered per-signal breakdown with contribution
+ * shares, threshold margins, human-readable descriptions, and a decision summary.
  *
- * For `invalid_risk_context` and early-block paths (no signals), the explanation
- * reflects the blocking condition without leaking internal thresholds.
+ * Complexity: O(S log S) time and O(S) space where S <= 5 is the triggered signal count.
  */
 export function explainRiskAssessment(
   assessment: TransferRiskAssessment,
@@ -112,15 +195,25 @@ export function explainRiskAssessment(
       ...assessment,
       explanations: [],
       summary: "Risk context is invalid; policy parameters could not be validated. Transfer blocked.",
-      policyThresholds: { reviewScore: policy.reviewScore, blockScore: policy.blockScore }
+      policyThresholds: { reviewScore: policy.reviewScore, blockScore: policy.blockScore },
+      thresholdMargin: { toReview: 0, toBlock: 0 },
+      decisionBasis: "invalid_context"
     };
   }
 
-  const explanations: RiskSignalExplanation[] = assessment.signals.map((signal) => ({
-    signal,
-    weight: policy.weights[signal] ?? 0,
-    description: SIGNAL_DESCRIPTIONS[signal]
-  }));
+  const totalWeight = assessment.signals.reduce((sum, signal) => sum + (policy.weights[signal] ?? 0), 0);
+
+  const explanations: RiskSignalExplanation[] = assessment.signals
+    .map((signal) => {
+      const weight = policy.weights[signal] ?? 0;
+      return {
+        signal,
+        weight,
+        description: SIGNAL_DESCRIPTIONS[signal],
+        contributionShare: totalWeight > 0 ? Number((weight / totalWeight).toFixed(4)) : 0
+      };
+    })
+    .sort((left, right) => right.weight - left.weight || left.signal.localeCompare(right.signal));
 
   const signalBreakdown = explanations.length > 0
     ? explanations.map((e) => `${e.signal} (+${e.weight})`).join(", ")
@@ -132,24 +225,33 @@ export function explainRiskAssessment(
     ...assessment,
     explanations,
     summary,
-    policyThresholds: { reviewScore: policy.reviewScore, blockScore: policy.blockScore }
+    policyThresholds: { reviewScore: policy.reviewScore, blockScore: policy.blockScore },
+    thresholdMargin: {
+      toReview: Math.max(0, policy.reviewScore - assessment.score),
+      toBlock: Math.max(0, policy.blockScore - assessment.score)
+    },
+    decisionBasis: inferDecisionBasis(assessment, policy)
   };
 }
 
 /**
- * Produces an explainable risk assessment with role-based access control (#461).
+ * Produces an explainable risk assessment with role-based access control (#461, #572).
  *
- * - Privileged actors ("maintainer", "organizer", "reviewer"): receive the complete breakdown,
- *   including per-signal weights, policy thresholds, and internal descriptions.
- * - Unprivileged actors ("attendee", "anonymous"): receive a sanitized explanation that conveys
- *   the outcome without leaking weight models or configurable thresholds.
+ * - Privileged actors ("maintainer", "organizer", "reviewer") with a valid identity:
+ *   receive the complete breakdown, including per-signal weights, contribution shares,
+ *   policy thresholds, and internal descriptions.
+ * - Unprivileged or malformed actors ("attendee", "anonymous", blank id): fail closed
+ *   to a sanitized explanation that conveys the outcome without leaking weights or thresholds.
  */
 export function explainRiskAssessmentForActor(
   assessment: TransferRiskAssessment,
   actor: RiskExplainerActor,
   policy: TransferRiskPolicy = DEFAULT_TRANSFER_RISK_POLICY
 ): ExplainableRiskAssessment | SanitizedExplainableRiskAssessment {
-  const isPrivileged = actor.role === "maintainer" || actor.role === "organizer" || actor.role === "reviewer";
+  const hasValidIdentity = actor != null && (actor.id === undefined || actor.id.trim().length > 0);
+  const isPrivileged =
+    hasValidIdentity &&
+    (actor.role === "maintainer" || actor.role === "organizer" || actor.role === "reviewer");
 
   if (isPrivileged) {
     return explainRiskAssessment(assessment, policy);
@@ -172,5 +274,22 @@ export function explainRiskAssessmentForActor(
     signalsCount: assessment.signals.length,
     isSanitized: true
   };
+}
+
+/**
+ * Single-call vertical slice combining transfer risk assessment and role-scoped
+ * explainability (#572). Fails closed on invalid context or unprivileged callers.
+ */
+export function evaluateExplainableTransferRisk(
+  state: DomainState,
+  request: TransferTicketParams,
+  actor: RiskExplainerActor,
+  context: TransferRiskContext = {}
+): ExplainableRiskAssessment | SanitizedExplainableRiskAssessment {
+  const effectivePolicy = validRiskContext(context)
+    ? (context.policy ?? DEFAULT_TRANSFER_RISK_POLICY)
+    : DEFAULT_TRANSFER_RISK_POLICY;
+  const assessment = assessTransferRisk(state, request, context);
+  return explainRiskAssessmentForActor(assessment, actor, effectivePolicy);
 }
 
