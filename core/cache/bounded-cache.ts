@@ -55,6 +55,7 @@ import type { CacheEntry, InspectionContext, StaleInspectionReport } from "./typ
 export type CacheReadErrorCode = "cache_miss" | "cache_expired" | "cache_stale";
 export type CacheWriteErrorCode = "cache_stale_write";
 export type CacheFlushErrorCode = "cache_unauthorized";
+export type CacheInvalidationErrorCode = "cache_unauthorized" | "cache_invalid_bound";
 
 export interface BoundedCacheOptions {
   /** Upper bound on stored entries; the least recently used one is evicted. */
@@ -95,6 +96,39 @@ export type CacheLoadOptions = CacheWriteOptions & CacheReadOptions;
 export interface SweepResult {
   readonly examined: number;
   readonly removed: number;
+}
+
+export interface BoundedSweepResult extends SweepResult {
+  readonly nextCursor?: string;
+  readonly hasMore: boolean;
+}
+
+export interface BoundedInvalidationOptions {
+  readonly maxScan?: number;
+  readonly cursor?: string;
+}
+
+export interface BoundedInvalidationResult {
+  readonly examined: number;
+  readonly removed: number;
+  readonly invalidatedKeys: readonly string[];
+  readonly nextCursor?: string;
+  readonly hasMore: boolean;
+}
+
+export interface AuthorizedBatchInvalidationRequest {
+  readonly keys: readonly string[];
+  readonly reason: string;
+  readonly maxKeys?: number;
+  readonly dryRun?: boolean;
+}
+
+export interface AuthorizedBatchInvalidationResult {
+  readonly dryRun: boolean;
+  readonly removed: number;
+  readonly invalidatedKeys: readonly string[];
+  /** Restores entries removed by this call if they have not expired or been superseded. */
+  readonly rollback: () => number;
 }
 
 export interface StaleEviction {
@@ -146,6 +180,18 @@ export interface BoundedCache<V> {
    * the expired ones. Call it on a timer to reclaim memory in bounded steps.
    */
   sweepExpired(maxScan?: number): SweepResult;
+  /** Cursor-resumable bounded TTL sweep (`O(maxScan)` per call). */
+  sweepExpiredBounded(maxScan?: number, cursor?: string): BoundedSweepResult;
+  /** Cursor-resumable bounded predicate invalidation (`O(maxScan)` per call). */
+  invalidateWhereBounded(
+    predicate: (entry: CacheEntry<V>) => boolean,
+    options?: BoundedInvalidationOptions
+  ): BoundedInvalidationResult;
+  /** Authorized, bounded batch invalidation with dry-run and rollback support. */
+  invalidateBatchAuthorized(
+    auth: AuthContext,
+    request: AuthorizedBatchInvalidationRequest
+  ): Result<AuthorizedBatchInvalidationResult, CacheInvalidationErrorCode>;
   /** Read-only stale report over the live entries (no eviction). */
   inspect(context?: CacheInspectionContext): StaleInspectionReport;
   /** Evicts every entry `inspect` flags. An operator action: requires `admin:recovery`. */
@@ -412,6 +458,186 @@ export function createBoundedCache<V>(options: BoundedCacheOptions): BoundedCach
     return { examined, removed: expired.length };
   }
 
+  function sweepExpiredBounded(
+    maxScan: number = DEFAULT_SWEEP_SCAN,
+    cursor?: string
+  ): BoundedSweepResult {
+    requirePositiveInteger("maxScan", maxScan);
+    const at = now();
+    const allKeys = Array.from(entries.keys());
+    let startIdx = 0;
+    if (cursor !== undefined) {
+      const idx = allKeys.indexOf(cursor);
+      if (idx !== -1) startIdx = idx + 1;
+    }
+
+    let examined = 0;
+    let lastVisitedKey: string | undefined;
+    const expired: string[] = [];
+
+    for (let i = startIdx; i < allKeys.length && examined < maxScan; i++) {
+      const key = allKeys[i];
+      lastVisitedKey = key;
+      examined += 1;
+      const entry = entries.get(key);
+      if (entry && isExpired(entry, at)) {
+        expired.push(key);
+      }
+    }
+
+    for (const key of expired) drop(key);
+    expirations += expired.length;
+    const endIdx = startIdx + examined;
+    const hasMore = endIdx < allKeys.length && lastVisitedKey !== undefined;
+    return {
+      examined,
+      removed: expired.length,
+      nextCursor: hasMore ? lastVisitedKey : undefined,
+      hasMore
+    };
+  }
+
+  function invalidateWhereBounded(
+    predicate: (entry: CacheEntry<V>) => boolean,
+    options: BoundedInvalidationOptions = {}
+  ): BoundedInvalidationResult {
+    const maxScan = options.maxScan ?? DEFAULT_SWEEP_SCAN;
+    requirePositiveInteger("maxScan", maxScan);
+    const allKeys = Array.from(entries.keys());
+    let startIdx = 0;
+    if (options.cursor !== undefined) {
+      const idx = allKeys.indexOf(options.cursor);
+      if (idx !== -1) startIdx = idx + 1;
+    }
+
+    let examined = 0;
+    let lastVisitedKey: string | undefined;
+    const invalidatedKeys: string[] = [];
+
+    for (let i = startIdx; i < allKeys.length && examined < maxScan; i++) {
+      const key = allKeys[i];
+      lastVisitedKey = key;
+      examined += 1;
+      const entry = entries.get(key);
+      if (entry && predicate(toCacheEntry(key, entry))) {
+        drop(key);
+        inflight.delete(key);
+        invalidatedKeys.push(key);
+      }
+    }
+
+    invalidations += invalidatedKeys.length;
+    const endIdx = startIdx + examined;
+    const hasMore = endIdx < allKeys.length && lastVisitedKey !== undefined;
+    return {
+      examined,
+      removed: invalidatedKeys.length,
+      invalidatedKeys,
+      nextCursor: hasMore ? lastVisitedKey : undefined,
+      hasMore
+    };
+  }
+
+  function invalidateBatchAuthorized(
+    auth: AuthContext,
+    request: AuthorizedBatchInvalidationRequest
+  ): Result<AuthorizedBatchInvalidationResult, CacheInvalidationErrorCode> {
+    const correlationId = newCorrelationId();
+    if (!hasPermission(auth.role, "admin:recovery") && !hasPermission(auth.role, "admin:config")) {
+      emitTelemetry({
+        op: "cache.batch_invalidated",
+        actorType: "user",
+        result: "failure",
+        correlationId,
+        errorCode: "cache_unauthorized",
+        payload: { cache: name, role: auth.role }
+      });
+      return err("cache_unauthorized");
+    }
+
+    const maxKeys = request.maxKeys ?? DEFAULT_SWEEP_SCAN;
+    if (
+      !Number.isSafeInteger(maxKeys) ||
+      maxKeys < 1 ||
+      maxKeys > 1000 ||
+      !Array.isArray(request.keys) ||
+      request.keys.length === 0 ||
+      request.keys.length > maxKeys ||
+      !request.reason?.trim()
+    ) {
+      return err("cache_invalid_bound");
+    }
+
+    const uniqueKeys = Array.from(new Set(request.keys));
+    const captured = new Map<string, StoredEntry<V>>();
+    const invalidatedKeys: string[] = [];
+
+    for (const key of uniqueKeys) {
+      const entry = entries.get(key);
+      if (!entry) continue;
+      invalidatedKeys.push(key);
+      if (!request.dryRun) {
+        captured.set(key, entry);
+        inflight.delete(key);
+        drop(key);
+      }
+    }
+
+    if (!request.dryRun) {
+      invalidations += invalidatedKeys.length;
+    }
+
+    emitTelemetry({
+      op: "cache.batch_invalidated",
+      actorType: "user",
+      result: "success",
+      correlationId,
+      payload: {
+        cache: name,
+        role: auth.role,
+        reason: request.reason,
+        dryRun: Boolean(request.dryRun),
+        requested: uniqueKeys.length,
+        removed: request.dryRun ? 0 : invalidatedKeys.length
+      }
+    });
+
+    const rollback = (): number => {
+      if (request.dryRun || captured.size === 0) return 0;
+      const restoreAt = now();
+      let restored = 0;
+      for (const [key, entry] of captured) {
+        if (isExpired(entry, restoreAt)) continue;
+        const current = entries.get(key);
+        if (
+          current &&
+          current.ledgerSequence !== undefined &&
+          entry.ledgerSequence !== undefined &&
+          current.ledgerSequence > entry.ledgerSequence
+        ) {
+          continue;
+        }
+        if (!current) {
+          store(key, entry);
+          if (entries.size > maxEntries) {
+            drop(entries.keys().next().value as string);
+            evictions += 1;
+          }
+          restored += 1;
+        }
+      }
+      captured.clear();
+      return restored;
+    };
+
+    return ok({
+      dryRun: Boolean(request.dryRun),
+      removed: request.dryRun ? 0 : invalidatedKeys.length,
+      invalidatedKeys,
+      rollback
+    });
+  }
+
   function inspect(context: CacheInspectionContext = {}): StaleInspectionReport {
     return StaleProjectionDetector.inspect(snapshot(), [], {
       ...context,
@@ -500,5 +726,21 @@ export function createBoundedCache<V>(options: BoundedCacheOptions): BoundedCach
     return { size: entries.size, hits, misses, evictions, invalidations, expirations, staleReads };
   }
 
-  return { get, set, getOrLoad, invalidate, invalidateWhere, invalidateEntity, sweepExpired, inspect, evictStale, clear, snapshot, stats };
+  return {
+    get,
+    set,
+    getOrLoad,
+    invalidate,
+    invalidateWhere,
+    invalidateEntity,
+    sweepExpired,
+    sweepExpiredBounded,
+    invalidateWhereBounded,
+    invalidateBatchAuthorized,
+    inspect,
+    evictStale,
+    clear,
+    snapshot,
+    stats
+  };
 }

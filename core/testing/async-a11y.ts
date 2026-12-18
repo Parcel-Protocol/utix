@@ -1,4 +1,5 @@
 import { screen, waitFor } from '@testing-library/dom';
+import { expect } from 'vitest';
 import {
   expectNoAxeViolations,
   expectRulePasses,
@@ -6,11 +7,31 @@ import {
   type AccessibilityReport,
 } from './axe';
 
+const STELLAR_SECRET_SEED_PATTERN = /\bS[A-Z2-7]{55}\b/;
+
 /**
- * Async error recovery accessibility helpers.
+ * Computes axe violations introduced between two reports in O(V1 + V2) time
+ * and O(V1) space by indexing baseline violation node counts in a Map.
+ */
+function diffNewViolations(
+  before: AccessibilityReport,
+  after: AccessibilityReport
+): AccessibilityReport['violations'] {
+  const baselineCounts = new Map<string, number>();
+  for (const violation of before.violations) {
+    baselineCounts.set(violation.id, violation.nodes.length);
+  }
+  return after.violations.filter(
+    (violation) => baselineCounts.get(violation.id) !== violation.nodes.length
+  );
+}
+
+/**
+ * Async error recovery accessibility helpers (#570).
  *
  * Tests that async operations properly announce errors and manage focus,
- * allowing screen reader and keyboard users to discover and respond to failures.
+ * allowing screen reader and keyboard users to discover and respond to failures
+ * in accordance with WCAG 2.1 AA (3.3.1, 3.3.3, 4.1.2, 4.1.3).
  */
 
 export interface AsyncErrorScenario {
@@ -23,11 +44,34 @@ export interface AsyncErrorScenario {
   };
 }
 
+export interface AsyncErrorRecoveryLifecycleScenario {
+  /** Verifies pre-mounted live region before async transitions begin (WCAG 4.1.3). */
+  expectPreMountedLiveRegion?: boolean;
+  /** Optional trigger for the normal idle -> loading -> success path. */
+  triggerNormal?: () => Promise<void>;
+  /** Trigger that produces a recoverable async failure. */
+  triggerError: () => Promise<void>;
+  /** Pattern matching the announced failure copy. */
+  errorTextPattern: RegExp | string;
+  /** Accessible name of the retry control exposed during failure. */
+  retryButtonName?: RegExp | string;
+  /** Optional custom retry trigger (defaults to activating the retry button via click/keyboard). */
+  triggerRetry?: () => Promise<void>;
+  /** Pattern matching the recovered success copy after retry. */
+  recoveredTextPattern?: RegExp | string;
+  /** Expected focus target after error renders. */
+  focusOnError?: 'alert' | 'retry' | 'any-inside-container';
+  /** When true, asserts that unauthorized failures do not expose an enabled retry/privileged action. */
+  isAuthorizationError?: boolean;
+  /** Label of a privileged control that must be absent or disabled on authorization failure. */
+  forbiddenActionName?: RegExp | string;
+}
+
 /**
  * Verifies that an async operation announces errors accessibly.
  * - Error message is announced to screen readers via a live region or alert
  * - Error text is visible and descriptive
- * - Focus is managed appropriately
+ * - Focus is managed appropriately when focus expectations are provided
  */
 export async function expectAsyncErrorAnnouncement(
   container: Element,
@@ -40,26 +84,36 @@ export async function expectAsyncErrorAnnouncement(
   // Wait for error to appear
   if (scenario.errorTextPattern) {
     await waitFor(() => {
-      expect(() => {
-        if (typeof scenario.errorTextPattern === 'string') {
-          screen.getByText(scenario.errorTextPattern);
-        } else {
-          screen.getByText(scenario.errorTextPattern);
-        }
-      }).not.toThrow();
+      expect(screen.getByText(scenario.errorTextPattern!)).toBeInTheDocument();
     });
   }
 
-  // Check for violations introduced by error state
-  const afterReport = await collectAccessibilityReport(container);
+  // Verify expected ARIA role when specified
+  if (scenario.errorRoleExpected) {
+    const roleElement = await waitFor(() => {
+      const el = screen.getByRole(scenario.errorRoleExpected!);
+      expect(el).toBeInTheDocument();
+      return el;
+    });
 
-  // Error should not introduce new violations
-  const newViolations = afterReport.violations.filter(
-    violation =>
-      !beforeReport.violations.some(
-        before => before.id === violation.id && before.nodes.length === violation.nodes.length
-      )
-  );
+    if (scenario.errorRoleExpected === 'alert') {
+      const liveAttr = roleElement.getAttribute('aria-live');
+      expect(liveAttr === null || liveAttr === 'assertive').toBe(true);
+    }
+
+    if (scenario.focusExpectation?.shouldMoveToError) {
+      expect(document.activeElement).toBe(roleElement);
+    }
+  }
+
+  if (scenario.focusExpectation?.shouldMoveToRetry) {
+    const active = document.activeElement as HTMLElement | null;
+    expect(active?.tagName).toBe('BUTTON');
+  }
+
+  // Check for violations introduced by error state in O(V1 + V2)
+  const afterReport = await collectAccessibilityReport(container);
+  const newViolations = diffNewViolations(beforeReport, afterReport);
 
   expect(newViolations, `New accessibility violations in error state: ${JSON.stringify(newViolations)}`).toHaveLength(0);
 }
@@ -77,13 +131,7 @@ export async function expectKeyboardAccessibleErrorRecovery(
   // Error message should be in document
   if (scenario.errorTextPattern) {
     await waitFor(() => {
-      expect(() => {
-        if (typeof scenario.errorTextPattern === 'string') {
-          screen.getByText(scenario.errorTextPattern);
-        } else {
-          screen.getByText(scenario.errorTextPattern);
-        }
-      }).not.toThrow();
+      expect(screen.getByText(scenario.errorTextPattern!)).toBeInTheDocument();
     });
   }
 
@@ -92,8 +140,115 @@ export async function expectKeyboardAccessibleErrorRecovery(
   expect(retryButton).toBeInTheDocument();
   expect(retryButton).not.toHaveAttribute('disabled');
 
+  // Verify keyboard focusability (tabIndex must not be -1)
+  expect(retryButton.getAttribute('tabindex')).not.toBe('-1');
+  retryButton.focus();
+  expect(document.activeElement).toBe(retryButton);
+
   // No violations in keyboard-focused error state
   await expectNoAxeViolations(container);
+}
+
+/**
+ * Full async error recovery accessibility assertion covering normal, failure,
+ * retry, and authorization paths (#570).
+ *
+ * Complexity:
+ * - Time: O(D + V) per state transition where D is DOM size scanned by axe-core
+ *   and V is violation count (linear Map-based diffing).
+ * - Space: O(V) for baseline violation map.
+ */
+export async function expectAsyncErrorRecoveryLifecycle(
+  container: Element,
+  scenario: AsyncErrorRecoveryLifecycleScenario
+): Promise<void> {
+  if (scenario.expectPreMountedLiveRegion) {
+    const liveRegions = container.querySelectorAll('[aria-live], [role="alert"], [role="status"]');
+    expect(liveRegions.length).toBeGreaterThan(0);
+  }
+
+  // 1. Optional normal path verification
+  if (scenario.triggerNormal) {
+    await expectNoAxeViolations(container);
+    await scenario.triggerNormal();
+    await expectNoAxeViolations(container);
+  }
+
+  // 2. Failure / authorization path verification
+  const beforeErrorReport = await collectAccessibilityReport(container);
+  await scenario.triggerError();
+
+  const alertEl = await waitFor(() => {
+    const alert = screen.getByRole('alert');
+    expect(alert).toBeInTheDocument();
+    const alertText = alert.textContent ?? '';
+    if (typeof scenario.errorTextPattern === 'string') {
+      expect(alertText).toContain(scenario.errorTextPattern);
+    } else {
+      expect(alertText).toMatch(scenario.errorTextPattern);
+    }
+    return alert;
+  });
+
+  // Assertive live region semantics (role="alert" implies assertive, explicit aria-live must not downgrade it)
+  const livePoliteness = alertEl.getAttribute('aria-live');
+  expect(livePoliteness === null || livePoliteness === 'assertive').toBe(true);
+
+  // Loading indicator must not remain stuck busy on error
+  expect(container.querySelector('[aria-busy="true"]')).toBeNull();
+
+  // Read-only Stellar security invariant: error announcements never echo secret seeds
+  expect(STELLAR_SECRET_SEED_PATTERN.test(alertEl.textContent ?? '')).toBe(false);
+
+  // Focus management assertion
+  if (scenario.focusOnError === 'alert') {
+    expect(document.activeElement).toBe(alertEl);
+  } else if (scenario.focusOnError === 'retry' && scenario.retryButtonName) {
+    const retryBtn = screen.getByRole('button', { name: scenario.retryButtonName });
+    expect(document.activeElement).toBe(retryBtn);
+  } else if (scenario.focusOnError === 'any-inside-container') {
+    expect(container.contains(document.activeElement)).toBe(true);
+  }
+
+  const afterErrorReport = await collectAccessibilityReport(container);
+  const newErrorViolations = diffNewViolations(beforeErrorReport, afterErrorReport);
+  expect(newErrorViolations).toHaveLength(0);
+
+  // 3. Authorization error invariant: forbidden action must be absent or disabled
+  if (scenario.isAuthorizationError) {
+    if (scenario.forbiddenActionName) {
+      const forbiddenBtn = screen.queryByRole('button', { name: scenario.forbiddenActionName });
+      if (forbiddenBtn) {
+        expect(forbiddenBtn).toBeDisabled();
+      }
+    }
+    return;
+  }
+
+  // 4. Retry & recovery path verification
+  if (scenario.triggerRetry || scenario.retryButtonName) {
+    if (scenario.triggerRetry) {
+      await scenario.triggerRetry();
+    } else if (scenario.retryButtonName) {
+      const retryBtn = screen.getByRole('button', { name: scenario.retryButtonName });
+      expect(retryBtn).toBeEnabled();
+      retryBtn.focus();
+      expect(document.activeElement).toBe(retryBtn);
+      retryBtn.click();
+    }
+
+    if (scenario.recoveredTextPattern) {
+      await waitFor(() => {
+        expect(screen.getAllByText(scenario.recoveredTextPattern!).length).toBeGreaterThan(0);
+      });
+    }
+
+    // Error alert should clear upon recovery and container must remain WCAG-compliant
+    await waitFor(() => {
+      expect(container.querySelector('[aria-busy="true"]')).toBeNull();
+    });
+    await expectNoAxeViolations(container);
+  }
 }
 
 /**
@@ -229,13 +384,7 @@ export async function getAsyncErrorA11yReport(
 
   if (scenario.errorTextPattern) {
     await waitFor(() => {
-      expect(() => {
-        if (typeof scenario.errorTextPattern === 'string') {
-          screen.getByText(scenario.errorTextPattern);
-        } else {
-          screen.getByText(scenario.errorTextPattern);
-        }
-      }).not.toThrow();
+      expect(screen.getByText(scenario.errorTextPattern!)).toBeInTheDocument();
     });
   }
 

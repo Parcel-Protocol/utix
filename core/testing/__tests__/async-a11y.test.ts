@@ -1,3 +1,4 @@
+import * as React from 'react';
 import { describe, it, expect, beforeEach } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -23,24 +24,26 @@ describe('Async Error Recovery Accessibility', () => {
           setIsLoading(true);
           try {
             throw new Error('Network error');
-          } catch (e) {
+          } catch {
             setError('Failed to load data. Please try again.');
           } finally {
             setIsLoading(false);
           }
         };
 
-        return (
-          <div>
-            <button onClick={handleError} disabled={isLoading}>
-              {isLoading ? 'Loading...' : 'Load'}
-            </button>
-            {error && <div role="alert">{error}</div>}
-          </div>
+        return React.createElement(
+          'div',
+          null,
+          React.createElement(
+            'button',
+            { onClick: handleError, disabled: isLoading },
+            isLoading ? 'Loading...' : 'Load'
+          ),
+          error ? React.createElement('div', { role: 'alert' }, error) : null
         );
       };
 
-      const { container } = render(<TestComponent />);
+      const { container } = render(React.createElement(TestComponent));
       const user = userEvent.setup();
 
       await expectAsyncErrorAnnouncement(container, {
@@ -51,7 +54,7 @@ describe('Async Error Recovery Accessibility', () => {
             expect(screen.getByRole('alert')).toBeInTheDocument();
           });
         },
-        errorTextPattern: 'Failed to load data',
+        errorTextPattern: /Failed to load data/i,
         errorRoleExpected: 'alert',
       });
     });
@@ -63,20 +66,20 @@ describe('Async Error Recovery Accessibility', () => {
         const handleError = async () => {
           try {
             throw new Error('Test error');
-          } catch (e) {
+          } catch {
             setError('An error occurred');
           }
         };
 
-        return (
-          <div>
-            <button onClick={handleError}>Trigger Error</button>
-            {error && <div role="alert">{error}</div>}
-          </div>
+        return React.createElement(
+          'div',
+          null,
+          React.createElement('button', { onClick: handleError }, 'Trigger Error'),
+          error ? React.createElement('div', { role: 'alert' }, error) : null
         );
       };
 
-      const { container } = render(<TestComponent />);
+      const { container } = render(React.createElement(TestComponent));
       const user = userEvent.setup();
 
       const report = await getAsyncErrorA11yReport(container, {
@@ -102,23 +105,22 @@ describe('Async Error Recovery Accessibility', () => {
 
         const handleState = async (newState: typeof state) => {
           setState(newState);
-          await new Promise(resolve => setTimeout(resolve, 100));
+          await new Promise(resolve => setTimeout(resolve, 10));
         };
 
-        return (
-          <div>
-            <button onClick={() => handleState('loading')}>Trigger Loading</button>
-            <button onClick={() => handleState('error')}>Trigger Error</button>
-            <button onClick={() => handleState('success')}>Trigger Success</button>
-
-            {state === 'loading' && <div aria-busy="true">Loading...</div>}
-            {state === 'error' && <div role="alert">Error occurred</div>}
-            {state === 'success' && <div role="status">Success!</div>}
-          </div>
+        return React.createElement(
+          'div',
+          null,
+          React.createElement('button', { onClick: () => handleState('loading') }, 'Trigger Loading'),
+          React.createElement('button', { onClick: () => handleState('error') }, 'Trigger Error'),
+          React.createElement('button', { onClick: () => handleState('success') }, 'Trigger Success'),
+          state === 'loading' ? React.createElement('div', { 'aria-busy': 'true' }, 'Loading...') : null,
+          state === 'error' ? React.createElement('div', { role: 'alert' }, 'Error occurred') : null,
+          state === 'success' ? React.createElement('div', { role: 'status' }, 'Success!') : null
         );
       };
 
-      const { container } = render(<TestComponent />);
+      const { container } = render(React.createElement(TestComponent));
       const user = userEvent.setup();
 
       await expectAsyncStateAccessible(container, {
@@ -154,20 +156,22 @@ describe('Async Error Recovery Accessibility', () => {
           setError(null);
         };
 
-        return (
-          <div>
-            <button onClick={handleError}>Start Operation</button>
-            {error && (
-              <>
-                <div role="alert">{error}</div>
-                <button onClick={handleRetry}>Retry Operation</button>
-              </>
-            )}
-          </div>
+        return React.createElement(
+          'div',
+          null,
+          React.createElement('button', { onClick: handleError }, 'Start Operation'),
+          error
+            ? React.createElement(
+                React.Fragment,
+                null,
+                React.createElement('div', { role: 'alert' }, error),
+                React.createElement('button', { onClick: handleRetry }, 'Retry Operation')
+              )
+            : null
         );
       };
 
-      const { container } = render(<TestComponent />);
+      const { container } = render(React.createElement(TestComponent));
       const user = userEvent.setup();
 
       await expectKeyboardAccessibleErrorRecovery(container, {
@@ -190,25 +194,27 @@ describe('Async Error Recovery Accessibility', () => {
         const [error, setError] = React.useState<string | null>(null);
         const alertRef = React.useRef<HTMLDivElement>(null);
 
+        React.useEffect(() => {
+          if (error) {
+            alertRef.current?.focus();
+          }
+        }, [error]);
+
         const handleError = async () => {
           setError('Error occurred');
-          // Focus error message for screen readers
-          alertRef.current?.focus();
         };
 
-        return (
-          <div>
-            <button onClick={handleError}>Trigger</button>
-            {error && (
-              <div ref={alertRef} role="alert" tabIndex={-1}>
-                {error}
-              </div>
-            )}
-          </div>
+        return React.createElement(
+          'div',
+          null,
+          React.createElement('button', { onClick: handleError }, 'Trigger'),
+          error
+            ? React.createElement('div', { ref: alertRef, role: 'alert', tabIndex: -1 }, error)
+            : null
         );
       };
 
-      const { container } = render(<TestComponent />);
+      const { container } = render(React.createElement(TestComponent));
       const user = userEvent.setup();
 
       const button = screen.getByRole('button');
@@ -217,6 +223,7 @@ describe('Async Error Recovery Accessibility', () => {
       await waitFor(() => {
         const alert = screen.getByRole('alert');
         expect(alert).toBeInTheDocument();
+        expect(document.activeElement).toBe(alert);
       });
 
       // Verify no accessibility violations after focus change
@@ -224,6 +231,3 @@ describe('Async Error Recovery Accessibility', () => {
     });
   });
 });
-
-// Mock React for test file
-import * as React from 'react';

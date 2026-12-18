@@ -28,3 +28,7 @@ High-privilege sensitive actions (e.g., `admin:emergency_recovery`, private key 
 - `capability_exhausted`: Invocation limit reached (`remainingUses === 0`).
 - `capability_revoked`: Grant explicitly revoked prior to expiry.
 - `capability_unauthorized`: Grantee identity or requested capability does not match grant scope.
+
+## Related issues
+
+- #434 (original implementation) and #494 (follow-up). #494 adds tests showing that a grant stays usable (`remainingUses` unchanged) after every retry fails, and that a wrong grantee or capability is rejected with `capability_unauthorized` before the action runs.

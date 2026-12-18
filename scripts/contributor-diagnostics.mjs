@@ -27,7 +27,15 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 async function main() {
   const isJson = process.argv.includes("--json");
   const isStrict = process.argv.includes("--strict");
+  const includeSetupChecks = process.argv.includes("--setup");
   const enforceAuth = process.argv.includes("--enforce-auth") || process.argv.includes("--actor");
+
+  const parsedPermissions = [];
+  for (let i = 0; i < process.argv.length; i += 1) {
+    if (process.argv[i] === "--permission" && process.argv[i + 1]) {
+      parsedPermissions.push(process.argv[i + 1]);
+    }
+  }
 
   let actor;
   const actorIdx = process.argv.indexOf("--actor");
@@ -35,7 +43,9 @@ async function main() {
     const actorId = process.argv[actorIdx + 1];
     const permissions = process.argv.includes("--no-permission")
       ? []
-      : [DIAGNOSTICS_RUN_PERMISSION];
+      : parsedPermissions.length > 0
+        ? parsedPermissions
+        : [DIAGNOSTICS_RUN_PERMISSION];
     actor = { kind: "contributor", id: actorId, permissions };
   } else if (!enforceAuth) {
     // Default local contributor actor
@@ -48,12 +58,14 @@ async function main() {
       report = await runDiagnostics({
         projectRoot: root,
         strict: isStrict,
+        includeSetupChecks,
         actor
       });
     } else {
       report = await runContributorDiagnostics({
         projectRoot: root,
-        strict: isStrict
+        strict: isStrict,
+        includeSetupChecks
       });
     }
 

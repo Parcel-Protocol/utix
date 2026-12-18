@@ -49,6 +49,10 @@ export interface PolicyDefinition {
     readonly maxAccountSubentries?: number;
     readonly requireSorobanSimulation?: boolean;
     readonly emergencyFreeze?: boolean;
+    readonly rateLimitPerMinute?: number;
+    readonly maxJobRetries?: number;
+    readonly maxJobRuntimeMs?: number;
+    readonly disallowedJobKinds?: readonly string[];
     readonly [key: string]: unknown;
   };
 }

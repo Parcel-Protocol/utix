@@ -23,7 +23,8 @@ export type DiagnosticCategory =
   | "environment"
   | "dependencies"
   | "registry"
-  | "boundaries";
+  | "boundaries"
+  | "setup";
 
 /** Permission required for the actor to execute diagnostics. */
 export const DIAGNOSTICS_RUN_PERMISSION = "diagnostics:run" as const;
@@ -65,6 +66,16 @@ export interface ContributorDiagnosticsReport {
   readonly authorization?: DiagnosticsAuthorizationOutcome;
 }
 
+/** Optional filesystem adapter for deterministic failure/retry testing. */
+export interface DiagnosticsFsAdapter {
+  readonly readFile: (filePath: string, encoding: "utf8") => Promise<string>;
+  readonly readdir: (
+    dirPath: string,
+    options: { withFileTypes: true }
+  ) => Promise<readonly { name: string; isDirectory: () => boolean }[]>;
+  readonly stat: (filePath: string) => Promise<{ isDirectory: () => boolean; isFile?: () => boolean }>;
+}
+
 export interface DiagnosticsOptions {
   readonly projectRoot?: string;
   readonly now?: number | Date;
@@ -72,4 +83,8 @@ export interface DiagnosticsOptions {
   readonly actor?: { kind: string; id: string; permissions?: readonly string[] };
   readonly maxAttempts?: number;
   readonly retryDelayMs?: number;
+  /** When true, runs additional local contributor setup prerequisite checks (#571). */
+  readonly includeSetupChecks?: boolean;
+  /** Optional injected fs adapter for deterministic failure and retry verification. */
+  readonly fsAdapter?: DiagnosticsFsAdapter;
 }

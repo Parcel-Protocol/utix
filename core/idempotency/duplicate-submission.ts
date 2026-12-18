@@ -208,3 +208,277 @@ export async function runDuplicateSubmissionRetry<T>(
     totalExecutions: first.executions + second.executions
   };
 }
+
+export interface ConflictingSubmissionRequest<T> {
+  readonly store: IdempotencyStore;
+  readonly key: string;
+  readonly operation: string;
+  readonly primaryRequest: unknown;
+  readonly conflictingRequest: unknown;
+  readonly actor: SubmissionActor;
+  readonly run: () => Result<T, string> | Promise<Result<T, string>>;
+  readonly conflictAttempts?: number;
+}
+
+export interface ConflictingSubmissionReport<T> {
+  readonly authorized: boolean;
+  readonly executions: number;
+  readonly conflicts: number;
+  readonly failures: readonly string[];
+  readonly value?: T;
+}
+
+/**
+ * Fires a primary submission concurrently with conflicting payloads sharing the
+ * same idempotency key. Verifies the winner executes once and every mismatched
+ * payload is rejected as `idempotency_key_conflict`.
+ */
+export async function runConflictingSubmissionScenario<T>(
+  input: ConflictingSubmissionRequest<T>
+): Promise<ConflictingSubmissionReport<T>> {
+  const auth = authorizeSubmission(input.actor);
+  if (!auth.ok) {
+    return {
+      authorized: false,
+      executions: 0,
+      conflicts: 0,
+      failures: [auth.code]
+    };
+  }
+
+  const conflictAttempts = Math.max(1, Math.min(32, Math.floor(input.conflictAttempts ?? 3)));
+  let executions = 0;
+  let conflicts = 0;
+  const failures: string[] = [];
+  let value: T | undefined;
+
+  // Claim and start primary request first, then race conflicting payloads against it.
+  const primaryPromise = withIdempotency<T>(input.store, {
+    key: input.key,
+    operation: input.operation,
+    request: input.primaryRequest,
+    run: async () => {
+      executions += 1;
+      return input.run();
+    }
+  });
+
+  const conflictPromises = Array.from({ length: conflictAttempts }, () =>
+    withIdempotency<T>(input.store, {
+      key: input.key,
+      operation: input.operation,
+      request: input.conflictingRequest,
+      run: async () => {
+        executions += 1;
+        return input.run();
+      }
+    })
+  );
+
+  const [primaryOutcome, ...conflictOutcomes] = await Promise.all([
+    primaryPromise,
+    ...conflictPromises
+  ]);
+
+  if (primaryOutcome.ok) {
+    value = primaryOutcome.value.value;
+  } else {
+    failures.push(primaryOutcome.code);
+  }
+
+  for (const outcome of conflictOutcomes) {
+    if (!outcome.ok && outcome.code === "idempotency_key_conflict") {
+      conflicts += 1;
+    } else if (!outcome.ok) {
+      failures.push(outcome.code);
+    }
+  }
+
+  return {
+    authorized: true,
+    executions,
+    conflicts,
+    failures,
+    ...(value === undefined ? {} : { value })
+  };
+}
+
+export interface StaggeredWaveScenarioRequest<T> {
+  readonly store: IdempotencyStore;
+  readonly key: string;
+  readonly operation: string;
+  readonly request?: unknown;
+  readonly actor: SubmissionActor;
+  readonly wave1Concurrency?: number;
+  readonly wave2Concurrency?: number;
+  readonly run: () => Result<T, string> | Promise<Result<T, string>>;
+}
+
+export interface StaggeredWaveScenarioReport<T> {
+  readonly authorized: boolean;
+  readonly executions: number;
+  readonly wave1InFlight: number;
+  readonly wave2Replays: number;
+  readonly failures: readonly string[];
+  readonly value?: T;
+}
+
+/**
+ * Deterministically exercises both concurrent in-flight lock contention (Wave 1)
+ * and post-completion duplicate replay (Wave 2) using an explicit microtask barrier.
+ */
+export async function runStaggeredDuplicateWavesScenario<T>(
+  input: StaggeredWaveScenarioRequest<T>
+): Promise<StaggeredWaveScenarioReport<T>> {
+  const auth = authorizeSubmission(input.actor);
+  if (!auth.ok) {
+    return {
+      authorized: false,
+      executions: 0,
+      wave1InFlight: 0,
+      wave2Replays: 0,
+      failures: [auth.code]
+    };
+  }
+
+  const wave1Count = boundedConcurrency(input.wave1Concurrency);
+  const wave2Count = boundedConcurrency(input.wave2Concurrency);
+
+  let releaseExecution!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseExecution = resolve;
+  });
+
+  let executions = 0;
+  let wave1InFlight = 0;
+  let wave2Replays = 0;
+  const failures: string[] = [];
+  let value: T | undefined;
+
+  const wave1Promises = Array.from({ length: wave1Count }, () =>
+    withIdempotency<T>(input.store, {
+      key: input.key,
+      operation: input.operation,
+      request: input.request,
+      run: async () => {
+        executions += 1;
+        await gate;
+        return input.run();
+      }
+    })
+  );
+
+  // Allow Wave 1 callers to contend on the in-flight key before releasing the first run.
+  await Promise.resolve();
+  releaseExecution();
+
+  const wave1Outcomes = await Promise.all(wave1Promises);
+  for (const outcome of wave1Outcomes) {
+    if (outcome.ok) {
+      if (value === undefined) value = outcome.value.value;
+    } else if (outcome.code === "idempotency_in_flight") {
+      wave1InFlight += 1;
+    } else {
+      failures.push(outcome.code);
+    }
+  }
+
+  const wave2Outcomes = await Promise.all(
+    Array.from({ length: wave2Count }, () =>
+      withIdempotency<T>(input.store, {
+        key: input.key,
+        operation: input.operation,
+        request: input.request,
+        run: async () => {
+          executions += 1;
+          return input.run();
+        }
+      })
+    )
+  );
+
+  for (const outcome of wave2Outcomes) {
+    if (outcome.ok && outcome.value.replayed) {
+      wave2Replays += 1;
+      if (value === undefined) value = outcome.value.value;
+    } else if (!outcome.ok) {
+      failures.push(outcome.code);
+    }
+  }
+
+  return {
+    authorized: true,
+    executions,
+    wave1InFlight,
+    wave2Replays,
+    failures,
+    ...(value === undefined ? {} : { value })
+  };
+}
+
+export interface MixedActorRaceReport<T> {
+  readonly unauthorizedRejected: number;
+  readonly authorizedExecutions: number;
+  readonly authorizedReplays: number;
+  readonly value?: T;
+}
+
+/**
+ * Races unauthorized actors alongside authorized actors on the same idempotency key,
+ * proving unauthorized callers cannot claim, block, or poison the key.
+ */
+export async function runMixedActorRaceScenario<T>(input: {
+  readonly store: IdempotencyStore;
+  readonly key: string;
+  readonly operation: string;
+  readonly request?: unknown;
+  readonly unauthorizedActors: readonly SubmissionActor[];
+  readonly authorizedActor: SubmissionActor;
+  readonly run: () => Result<T, string> | Promise<Result<T, string>>;
+}): Promise<MixedActorRaceReport<T>> {
+  let unauthorizedRejected = 0;
+  let authorizedExecutions = 0;
+  let authorizedReplays = 0;
+  let value: T | undefined;
+
+  const unauthTasks = input.unauthorizedActors.map(async (actor) => {
+    const auth = authorizeSubmission(actor);
+    if (!auth.ok) {
+      unauthorizedRejected += 1;
+      return;
+    }
+    await withIdempotency<T>(input.store, {
+      key: input.key,
+      operation: input.operation,
+      request: input.request,
+      run: input.run
+    });
+  });
+
+  const authTasks = Array.from({ length: 2 }, async () => {
+    const auth = authorizeSubmission(input.authorizedActor);
+    if (!auth.ok) return;
+    const res = await withIdempotency<T>(input.store, {
+      key: input.key,
+      operation: input.operation,
+      request: input.request,
+      run: async () => {
+        authorizedExecutions += 1;
+        return input.run();
+      }
+    });
+    if (res.ok) {
+      if (res.value.replayed) authorizedReplays += 1;
+      if (value === undefined) value = res.value.value;
+    }
+  });
+
+  await Promise.all([...unauthTasks, ...authTasks]);
+
+  return {
+    unauthorizedRejected,
+    authorizedExecutions,
+    authorizedReplays,
+    ...(value === undefined ? {} : { value })
+  };
+}
