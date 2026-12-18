@@ -174,3 +174,118 @@ export async function rollbackDerivedProjectionAuthorized(
 
   return rollbackDerivedProjection(name, { ...deps, auth });
 }
+
+/**
+ * Version-compatibility preflight (#499). Scans the event log (bounded) and
+ * proves every stored `type@version` can be lifted to the version the
+ * projection declares, BEFORE any slot is touched. A rebuild that would halt
+ * half-way on a missing upcaster is refused up front, so the active projection
+ * and its checkpoint are never disturbed by an incompatible deploy.
+ */
+export interface ProjectionCompatibilityIssue {
+  readonly type: string;
+  readonly version: number;
+  readonly firstSequence: number;
+  readonly reason: "newer_than_projection" | "missing_upcaster" | "upcaster_threw" | "undeclared_type";
+}
+
+export interface ProjectionCompatibilityReport {
+  readonly compatible: boolean;
+  readonly eventsScanned: number;
+  readonly truncated: boolean;
+  readonly versionsSeen: Readonly<Record<string, readonly number[]>>;
+  readonly issues: readonly ProjectionCompatibilityIssue[];
+}
+
+export interface CompatibilityOptions {
+  readonly maxEvents?: number;
+  readonly batchSize?: number;
+  /** Treat event types the projection does not declare as issues. Default false (they are ignored by replay). */
+  readonly strictTypes?: boolean;
+}
+
+export async function checkProjectionCompatibility(
+  spec: Pick<DerivedProjectionSpec<unknown>, "name" | "eventVersions">,
+  source: EventSource,
+  upcasters: UpcasterRegistry,
+  options: CompatibilityOptions = {}
+): Promise<ProjectionCompatibilityReport> {
+  const maxEvents = Math.max(1, Math.min(1_000_000, options.maxEvents ?? 100_000));
+  const batchSize = Math.max(1, Math.min(10_000, options.batchSize ?? 500));
+  const seen = new Map<string, { type: string; version: number; firstSequence: number; sample: ReplayEvent }>();
+  let after = 0;
+  let scanned = 0;
+  let truncated = false;
+  for (;;) {
+    const batch = await source.read(after, Math.min(batchSize, maxEvents - scanned));
+    if (batch.length === 0) break;
+    for (const evt of batch) {
+      const key = `${evt.type}@${evt.version}`;
+      if (!seen.has(key)) seen.set(key, { type: evt.type, version: evt.version, firstSequence: evt.sequence, sample: evt });
+      after = Math.max(after, evt.sequence);
+      scanned++;
+    }
+    if (scanned >= maxEvents) { truncated = true; break; }
+  }
+
+  const issues: ProjectionCompatibilityIssue[] = [];
+  const versionsSeen: Record<string, number[]> = {};
+  for (const entry of seen.values()) {
+    (versionsSeen[entry.type] ??= []).push(entry.version);
+    const target = Object.hasOwn(spec.eventVersions, entry.type) ? spec.eventVersions[entry.type] : undefined;
+    if (target === undefined) {
+      if (options.strictTypes) issues.push({ type: entry.type, version: entry.version, firstSequence: entry.firstSequence, reason: "undeclared_type" });
+      continue;
+    }
+    if (entry.version > target) {
+      issues.push({ type: entry.type, version: entry.version, firstSequence: entry.firstSequence, reason: "newer_than_projection" });
+      continue;
+    }
+    const lifted = upcasters.upcast(entry.sample, target);
+    if (isErr(lifted)) {
+      issues.push({
+        type: entry.type,
+        version: entry.version,
+        firstSequence: entry.firstSequence,
+        reason: lifted.code === "upcast_failed" ? "upcaster_threw" : "missing_upcaster"
+      });
+    }
+  }
+  for (const list of Object.values(versionsSeen)) list.sort((a, b) => a - b);
+  return { compatible: issues.length === 0, eventsScanned: scanned, truncated, versionsSeen, issues };
+}
+
+/**
+ * Authorized, preflighted rebuild: refuses with `unsupported_event_version` (and leaves
+ * every slot/pointer untouched) when the log contains versions the projection
+ * cannot read. Otherwise delegates to the authorized build.
+ */
+export async function buildVersionedProjectionAuthorized<TState>(
+  auth: AuthContext,
+  spec: DerivedProjectionSpec<TState>,
+  deps: Omit<ReplayDeps, "auth">,
+  options?: DerivedProjectionReplayOptions & { readonly compatibility?: CompatibilityOptions }
+): Promise<Result<DerivedProjectionReport<TState>, ReplayErrorCode, ReplayFailure>> {
+  if (!hasPermission(auth.role, DERIVED_PROJECTION_PERMISSION)) {
+    return err("replay_unauthorized", {
+      runId: "preflight",
+      projection: spec.name,
+      version: spec.version,
+      message: `Role "${auth.role}" is unauthorized to replay projections`,
+      checkpoint: 0,
+      retries: 0
+    });
+  }
+  const report = await checkProjectionCompatibility(spec, deps.source, deps.upcasters ?? createUpcasterRegistry(), options?.compatibility);
+  if (!report.compatible) {
+    return err("unsupported_event_version", {
+      runId: "preflight",
+      projection: spec.name,
+      version: spec.version,
+      message: `incompatible event versions: ${report.issues.map((i) => `${i.type}@v${i.version}:${i.reason}`).join(", ")}`,
+      checkpoint: 0,
+      retries: 0
+    });
+  }
+  return buildDerivedProjectionAuthorized(auth, spec, deps, options);
+}

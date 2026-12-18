@@ -18,6 +18,8 @@ export interface DependencyProbeOptions {
   sorobanRpcUrl?: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  /** Extra attempts after a network error or timeout (not after an HTTP answer). Clamped 0..2, default 1. */
+  retries?: number;
 }
 
 function safeEndpoint(input: string | undefined): string | null {
@@ -37,9 +39,17 @@ export async function probePublicDependencies(
 ): Promise<DependencyHealthInput> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const timeoutMs = Math.max(1, Math.min(10_000, options.timeoutMs ?? 2_500));
+  const retries = Math.max(0, Math.min(2, Math.trunc(options.retries ?? 1)));
   async function check(endpoint: string | undefined, rpc: boolean) {
     const url = safeEndpoint(endpoint);
     if (!url) return "degraded" as const;
+    let result: "healthy" | "degraded" | "down" | "retry" = "retry";
+    for (let attempt = 0; attempt <= retries && result === "retry"; attempt++) {
+      result = await once(url, rpc);
+    }
+    return result === "retry" ? "down" as const : result;
+  }
+  async function once(url: string, rpc: boolean): Promise<"healthy" | "degraded" | "down" | "retry"> {
     try {
       const response = await fetchImpl(url, {
         method: rpc ? "POST" : "GET",
@@ -57,7 +67,8 @@ export async function probePublicDependencies(
       }
       return "healthy" as const;
     } catch {
-      return "down" as const;
+      // Transient transport failure or timeout: retried within the bounded budget.
+      return "retry";
     }
   }
   const [horizon, soroban_rpc] = await Promise.all([

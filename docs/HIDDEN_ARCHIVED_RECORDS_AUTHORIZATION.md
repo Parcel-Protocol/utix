@@ -28,3 +28,7 @@ Utix implements granular access controls for records transitioning through activ
 
 - Moving an archived record directly to hidden is disallowed (`invalid_state_transition`); records must be restored first.
 - Transient storage contention is handled via `readAuthorizedRecord(..., { maxRetries: 3 })` with exponential backoff.
+
+## Related issues
+
+- #495 tracks authorization tests for hidden records. Coverage is in `core/archive/__tests__/authorized-hidden-archived-records.test.ts`.

@@ -20,6 +20,7 @@ import type {
 export interface ReadinessActor {
   readonly role: 'maintainer' | 'release_manager' | 'contributor' | 'guest';
   readonly userId?: string;
+  readonly permissions?: readonly string[];
 }
 
 export interface RollbackEvidenceBundle {
@@ -62,6 +63,8 @@ export interface MigrationReleaseConfig<TInput = unknown, TOutput = unknown> {
    * `currentVersion` is set. Copied before use; the caller's data is untouched.
    */
   readonly rehearsalRecords?: readonly unknown[];
+  /** Optional explicit permissions required on the actor in addition to role (#573). */
+  readonly requiredPermissions?: readonly string[];
 }
 
 export interface ReadinessCheckResult {
@@ -83,10 +86,42 @@ export interface ReleaseReadinessReport {
   readonly actor: ReadinessActor;
 }
 
+/**
+ * Deterministically serializes arbitrary snapshot payloads (including BigInt
+ * stroop values and objects with arbitrary key insertion orders) in O(N log N)
+ * key-sort time and O(N) space.
+ */
+function canonicalSerialize(value: unknown, seen = new WeakSet<object>()): string {
+  if (value === null || value === undefined) return String(value);
+  if (typeof value === 'bigint') return `"bigint:${value.toString()}"`;
+  if (typeof value !== 'object') return JSON.stringify(value);
+  if (value instanceof Date) return JSON.stringify(value.toISOString());
+  if (seen.has(value)) return '"[Circular]"';
+  seen.add(value);
+  if (Array.isArray(value)) {
+    const body = value.map((item) => canonicalSerialize(item, seen)).join(',');
+    seen.delete(value);
+    return `[${body}]`;
+  }
+  const keys = Object.keys(value as Record<string, unknown>).sort();
+  const entries = keys.map(
+    (k) => `${JSON.stringify(k)}:${canonicalSerialize((value as Record<string, unknown>)[k], seen)}`
+  );
+  seen.delete(value);
+  return `{${entries.join(',')}}`;
+}
+
+function isNonRetryableError(err: unknown): boolean {
+  if (typeof err !== 'object' || err === null) return false;
+  const candidate = err as { code?: unknown; retryable?: unknown };
+  if (candidate.retryable === false) return true;
+  return candidate.code === 'EACCES' || candidate.code === 'EPERM';
+}
+
 export class MigrationReleaseReadinessVerifier {
   /**
    * Generates a tamper-evident rollback evidence bundle for a given migration.
-   * Computes SHA-256 digests of the rollback notes, procedure, and state snapshot.
+   * Computes SHA-256 digests of the rollback notes, procedure, and canonical state snapshot.
    */
   public static generateRollbackEvidence<TInput, TOutput>(
     migration: MigrationDefinition<TInput, TOutput>,
@@ -97,7 +132,7 @@ export class MigrationReleaseReadinessVerifier {
     const rollbackPayload = `${migration.id}:${migration.fromVersion}->${migration.toVersion}:${migration.rollbackNotes}:${migration.forwardFixNotes}`;
     const rollbackScriptHash = createHash('sha256').update(rollbackPayload).digest('hex');
 
-    const snapshotPayload = snapshotData ? JSON.stringify(snapshotData) : snapshotId;
+    const snapshotPayload = snapshotData !== undefined ? canonicalSerialize(snapshotData) : snapshotId;
     const snapshotChecksum = createHash('sha256').update(snapshotPayload).digest('hex');
 
     const evidenceId = createHash('sha256')
@@ -119,17 +154,50 @@ export class MigrationReleaseReadinessVerifier {
   }
 
   /**
-   * Executes a probe with retry capability and exponential backoff.
+   * Verifies that a RollbackEvidenceBundle has not been tampered with against
+   * the migration definition and snapshot payload (#573).
+   */
+  public static verifyRollbackEvidenceIntegrity<TInput, TOutput>(
+    migration: MigrationDefinition<TInput, TOutput>,
+    evidence: RollbackEvidenceBundle,
+    snapshotData?: unknown
+  ): { readonly valid: boolean; readonly reason?: string } {
+    const expectedRollbackPayload = `${migration.id}:${migration.fromVersion}->${migration.toVersion}:${migration.rollbackNotes}:${migration.forwardFixNotes}`;
+    const expectedRollbackHash = createHash('sha256').update(expectedRollbackPayload).digest('hex');
+    if (evidence.rollbackScriptHash !== expectedRollbackHash) {
+      return { valid: false, reason: 'rollback_script_hash_mismatch' };
+    }
+    const expectedSnapshotPayload = snapshotData !== undefined ? canonicalSerialize(snapshotData) : evidence.snapshotId;
+    const expectedSnapshotChecksum = createHash('sha256').update(expectedSnapshotPayload).digest('hex');
+    if (evidence.snapshotChecksum !== expectedSnapshotChecksum) {
+      return { valid: false, reason: 'snapshot_checksum_mismatch' };
+    }
+    if (
+      evidence.migrationId !== migration.id ||
+      evidence.fromVersion !== migration.fromVersion ||
+      evidence.toVersion !== migration.toVersion
+    ) {
+      return { valid: false, reason: 'migration_metadata_mismatch' };
+    }
+    return { valid: true };
+  }
+
+  /**
+   * Executes a probe with bounded retry capability and exponential backoff.
+   * Non-retryable errors (including EACCES/EPERM) fail fast, and no unnecessary
+   * backoff sleep occurs after the final failed attempt.
    */
   public static async executeWithRetry(
     probe: ReadinessProbe,
     maxRetries: number = 3,
     initialBackoffMs: number = 50
   ): Promise<{ passed: boolean; attempts: number; error?: string }> {
+    const safeMaxRetries = Number.isFinite(maxRetries) ? Math.max(1, Math.floor(maxRetries)) : 3;
+    const safeInitialBackoff = Number.isFinite(initialBackoffMs) ? Math.max(0, Math.floor(initialBackoffMs)) : 50;
     let attempts = 0;
-    let delay = initialBackoffMs;
+    let delay = safeInitialBackoff;
 
-    while (attempts < maxRetries) {
+    while (attempts < safeMaxRetries) {
       attempts++;
       try {
         const passed = await probe.check();
@@ -137,7 +205,7 @@ export class MigrationReleaseReadinessVerifier {
           return { passed: true, attempts };
         }
       } catch (err: unknown) {
-        if (!probe.retryable || attempts >= maxRetries) {
+        if (!probe.retryable || isNonRetryableError(err) || attempts >= safeMaxRetries) {
           return {
             passed: false,
             attempts,
@@ -146,12 +214,13 @@ export class MigrationReleaseReadinessVerifier {
         }
       }
 
-      if (!probe.retryable) {
+      if (!probe.retryable || attempts >= safeMaxRetries) {
         break;
       }
 
-      // Small asynchronous backoff for retry simulation
-      await new Promise((resolve) => setTimeout(resolve, delay));
+      if (delay > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
       delay *= 2;
     }
 
@@ -171,13 +240,22 @@ export class MigrationReleaseReadinessVerifier {
     const evidenceList: RollbackEvidenceBundle[] = [];
 
     // 1. Authorization Path Verification
-    const isAuthorized = actor.role === 'maintainer' || actor.role === 'release_manager';
+    const hasValidRole = actor != null && (actor.role === 'maintainer' || actor.role === 'release_manager');
+    const hasValidUserId = actor?.userId === undefined || actor.userId.trim().length > 0;
+    let hasRequiredPermissions = true;
+    if (config.requiredPermissions && config.requiredPermissions.length > 0) {
+      const granted = new Set(actor?.permissions ?? []);
+      hasRequiredPermissions = config.requiredPermissions.every((perm) => granted.has(perm));
+    }
+    const isAuthorized = hasValidRole && hasValidUserId && hasRequiredPermissions;
     checks.push({
       checkName: 'actor_authorization',
       passed: isAuthorized,
       message: isAuthorized
         ? `Authorized caller with role '${actor.role}'`
-        : `Unauthorized actor role '${actor.role}' requires maintainer or release_manager`
+        : `Unauthorized actor role '${actor?.role ?? 'unknown'}' requires maintainer or release_manager${
+            !hasValidUserId ? ' with a non-empty userId' : !hasRequiredPermissions ? ' and required permissions' : ''
+          }`
     });
 
     if (!isAuthorized) {
