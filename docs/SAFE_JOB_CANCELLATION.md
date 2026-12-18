@@ -39,3 +39,7 @@ Both `cancelJob` and `retryCleanup` enforce access control before firing any abo
 This vertical slice is strictly additive:
 - Zero changes to `core/workers/queue.ts`, `workerJobMachine`, `JobPayload`, or `AuthContext`.
 - No migration is required.
+
+## Related issues
+
+- #437 (operation-level cancellation, `core/operations/cancellation.ts`) and #497 (job-level cancellation cleanup, this document).

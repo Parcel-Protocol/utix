@@ -72,10 +72,18 @@ export interface RiskSignalExplanation {
   readonly signal: RiskSignal;
   readonly weight: number;
   readonly description: string;
+  /** Share of the total risk score contributed by this signal (0..1). */
+  readonly contributionShare?: number;
 }
 
+export type RiskDecisionBasis =
+  | "score_threshold"
+  | "prior_decision"
+  | "invalid_context"
+  | "approved_override";
+
 /**
- * Explainable risk assessment for high-impact actions (#417).
+ * Explainable risk assessment for high-impact actions (#417, #572).
  * Extends the base assessment with a per-signal breakdown and a human-readable
  * summary. Internal review data: never expose to attendees.
  */
@@ -86,6 +94,12 @@ export interface ExplainableRiskAssessment extends TransferRiskAssessment {
     readonly reviewScore: number;
     readonly blockScore: number;
   };
+  /** Remaining score margin before crossing review and block thresholds. */
+  readonly thresholdMargin?: {
+    readonly toReview: number;
+    readonly toBlock: number;
+  };
+  readonly decisionBasis?: RiskDecisionBasis;
 }
 
 /**

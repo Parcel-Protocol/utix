@@ -1,4 +1,4 @@
-import { buildDependencyPublicStatus } from "@/core/status/dependency-health";
+import { buildDependencyPublicStatus, DEFAULT_CAPABILITY_GRAPH } from "@/core/status/dependency-health";
 import { probePublicDependencies } from "@/core/status/dependency-probe";
 
 export const runtime = "nodejs";
@@ -10,6 +10,8 @@ export async function GET(): Promise<Response> {
     horizonUrl: process.env.NEXT_PUBLIC_HORIZON_TESTNET_URL,
     sorobanRpcUrl: process.env.NEXT_PUBLIC_SOROBAN_RPC_TESTNET_URL
   });
-  const response = buildDependencyPublicStatus(process.env, Date.now(), signals);
+  const response = buildDependencyPublicStatus(process.env, Date.now(), signals, {
+    capabilities: DEFAULT_CAPABILITY_GRAPH
+  });
   return Response.json(response.body, { status: response.status, headers: response.headers });
 }

@@ -45,14 +45,15 @@ export function createSafeDelivery(options: SafeDeliveryOptions) {
     try {
       const accepted = await options.send(checked.value.destination, checked.value.contentType, input.body);
       if (!accepted) {
-        claims.release(key);
+        claims.release(key, now());
         return err("send_failed");
       }
-      claims.commit(key);
+      claims.commit(key, now());
       return ok({ duplicate: false });
     } catch {
       // Delivery outcome is unknown. Keep the reservation until TTL expires
       // rather than immediately retrying a possibly delivered request.
+      claims.markUnknown?.(key, now());
       return err("send_failed");
     }
   };
