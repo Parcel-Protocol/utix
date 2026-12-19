@@ -32,6 +32,13 @@ describe("imported record signatures", () => {
     expect(verify({ ...original, signature: { ...original.signature!, signerId: "key-2" } }).value).toBe(false);
   });
 
+  it("rejects a valid signed envelope replayed against a different record (#537)", () => {
+    const envelope = signed();
+    const forged = verifyImportedRecordProvenance({ id: "two" }, envelope, verifier);
+    expect(forged.ok).toBe(true);
+    if (forged.ok) expect(forged.value).toBe(false);
+  });
+
   it("refuses an envelope whose signature was stripped", () => {
     const { signature: _removed, ...stripped } = signed();
     expect(verify(stripped).code).toBe("provenance_signature_invalid");

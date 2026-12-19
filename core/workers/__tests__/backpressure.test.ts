@@ -154,6 +154,13 @@ describe("overflow path — reject policy", () => {
     const result = gate.enqueue({ operation: "analytics.aggregate" });
     expect(result.ok).toBe(true);
   });
+
+  it("never admits more than maxConcurrent even under a burst of simultaneous enqueue calls (#535)", () => {
+    const results = Array.from({ length: 10 }, () => gate.enqueue({ operation: "analytics.aggregate" }));
+    const admitted = results.filter((r) => r.ok).length;
+    expect(admitted).toBe(2); // bounded by maxConcurrent: 2
+    expect(gate.stats().live).toBeLessThanOrEqual(2);
+  });
 });
 
 // ─── Overflow — drop_oldest policy ───────────────────────────────────────────

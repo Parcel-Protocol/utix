@@ -187,6 +187,19 @@ describe("deterministic replay tests for multi-actor mutations (#423)", () => {
       expect(slot?.state.redemptionsCompleted).toBe(0);
       expect(slot?.state.transfersCompleted).toBe(2);
     });
+
+    it("reaches the same final state for two independent accounts regardless of their arrival interleaving (#534)", () => {
+      // Two unrelated accounts/tickets never touch each other's balances, so a
+      // concurrent system may interleave their events in either order; the
+      // folded result must still be identical either way.
+      const a = createReplayEvent(1, "account.created", 1, { address: "G_A", initialBalanceStroops: 1_000 });
+      const b = createReplayEvent(2, "account.created", 1, { address: "G_B", initialBalanceStroops: 2_000 });
+      const orderAB = expectedMultiActorState([a, b]);
+      const orderBA = expectedMultiActorState([{ ...b, sequence: 1 }, { ...a, sequence: 2 }]);
+
+      expect(orderAB.accounts["G_A"]).toEqual(orderBA.accounts["G_A"]);
+      expect(orderAB.accounts["G_B"]).toEqual(orderBA.accounts["G_B"]);
+    });
   });
 
   describe("failure paths: poison events, skip policy, validation failures, and sequence errors", () => {
