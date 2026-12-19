@@ -71,6 +71,11 @@ export const STEP_STATUSES: readonly StepStatus[] = [
  * that its effect reached the outside world". The runner will not touch such a
  * step on its own, because re-running it could double-apply; a human has to
  * confirm the external outcome first.
+ *
+ * `checkpointId` provides a durable, globally-unique identifier for this
+ * checkpoint, enabling correlation across service restarts and external
+ * systems. `checkpointCreatedAt` records when the checkpoint was first
+ * persisted, allowing expiry and cleanup logic.
  */
 export interface StepCheckpoint {
   readonly id: string;
@@ -82,6 +87,13 @@ export interface StepCheckpoint {
    * is presented to the outside world as the *same* request, not a new one.
    */
   readonly idempotencyKey: string;
+  /**
+   * Globally unique checkpoint identifier, persisted to storage for
+   * cross-service correlation and external system integration.
+   */
+  readonly checkpointId: string;
+  /** When the checkpoint was first persisted, in unix epoch ms. */
+  readonly checkpointCreatedAt: number;
   readonly sideEffectCommitted: boolean;
   readonly updatedAt: string;
   /** Result persisted by the step, replayed on resume instead of re-running. */
@@ -95,6 +107,7 @@ export interface OperationRecord {
   readonly state: OperationState;
   /** One entry per declared step, in declaration order. */
   readonly steps: readonly StepCheckpoint[];
+  /** Correlation ID shared across service boundaries for end-to-end tracing. */
   readonly correlationId: string;
   readonly createdAt: string;
   readonly updatedAt: string;
