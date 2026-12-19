@@ -147,6 +147,19 @@ const pd = problemDetailsFromCode("account_not_found", {
 });
 ```
 
+### `isProblemCode(value)`
+
+Runtime guard for untrusted boundaries (JSON payloads, logs, query params).
+Use it before switching on a machine code.
+
+```ts
+import { isProblemCode } from "@/core/errors/problem-details";
+
+if (isProblemCode(input.code)) {
+  // input.code is a stable ProblemCode
+}
+```
+
 ### `horizonToProblemDetails(classified, options?)`
 
 Bridges a `HorizonErrorClassification` (from `classifyHorizonError`) into a
@@ -232,6 +245,14 @@ can be repeated after a back-off. Use an exponential back-off with jitter.
 The Horizon Health tool shows real-time rate-limit thresholds.
 
 ## Failure modes and rollback
+
+### Unknown or untrusted code values
+
+When a code arrives from an untrusted boundary (JSON, logs, query params),
+validate it with `isProblemCode()` before switching on it. Unknown strings must
+not be cast to `ProblemCode`; map them to a safe fallback such as
+`internal_error` (or the relevant transport `*_unknown` code) and preserve the
+correlation ID for diagnosis.
 
 ### Rolling back the taxonomy (removing a code)
 
