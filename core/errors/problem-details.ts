@@ -544,6 +544,16 @@ export function getProblemDefinition(code: ProblemCode): ProblemDefinition {
 }
 
 /**
+ * Runtime guard for stable problem-details machine codes.
+ *
+ * Use this at untyped boundaries (JSON payloads, query params, logs) before
+ * switching on a `ProblemCode`.
+ */
+export function isProblemCode(value: unknown): value is ProblemCode {
+  return typeof value === "string" && Object.hasOwn(PROBLEM_CODES, value);
+}
+
+/**
  * Whether a problem code indicates the operation is safe to retry.
  */
 export function isProblemRetryable(code: ProblemCode): boolean {
