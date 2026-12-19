@@ -16,9 +16,16 @@ export type Permission =
   | 'admin:replay'
   | 'admin:config';
 
+export interface GrantedCapability {
+  /** The permission granted. */
+  permission: Permission;
+  /** When the grant expires (unix epoch ms). 0 or unspecified means no expiry. */
+  expiresAt: number;
+}
+
 export interface RolePermissions {
   role: Role;
-  permissions: Permission[];
+  permissions: GrantedCapability[];
 }
 
 export const ROLE_PERMISSIONS: Record<Role, Permission[]> = {
