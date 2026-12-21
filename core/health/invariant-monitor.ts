@@ -1,6 +1,7 @@
 /**
  * Read-only financial and ownership invariant probe. The ledger is the source
  * of truth for balances; this monitor never rewrites a cached projection.
+ * (Closes #540.)
  */
 import type { AuthContext } from "@/core/auth/middleware";
 import { hasPermission } from "@/core/auth/types";

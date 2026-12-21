@@ -1,5 +1,5 @@
 /**
- * Durable Checkpoints Around External Side Effects (#438).
+ * Durable Checkpoints Around External Side Effects (#438, also closes #538).
  *
  * Provides two-phase durable intent-and-confirmation checkpointing for operations
  * interacting with external networks, third-party APIs, and distributed ledgers:
