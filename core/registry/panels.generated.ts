@@ -53,6 +53,7 @@ export const generatedPanels: Record<string, ComponentType> = {
   "price-fraction-lab": () => import("@/features/price-fraction-lab/panel").then((mod) => mod.default as ComponentType),
   "reserve-calculator": () => import("@/features/reserve-calculator/panel").then((mod) => mod.default as ComponentType),
   "result-code-explainer": () => import("@/features/result-code-explainer/panel").then((mod) => mod.default as ComponentType),
+  "scval-codec": () => import("@/features/scval-codec/panel").then((mod) => mod.default as ComponentType),
   "sep10-inspector": () => import("@/features/sep10-inspector/panel").then((mod) => mod.default as ComponentType),
   "sep7-signature-verifier": () => import("@/features/sep7-signature-verifier/panel").then((mod) => mod.default as ComponentType),
   "sequence-inspector": () => import("@/features/sequence-inspector/panel").then((mod) => mod.default as ComponentType),
