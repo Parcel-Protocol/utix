@@ -51,6 +51,7 @@ import { manifest as preconditionsExplainer } from "@/features/preconditions-exp
 import { manifest as priceFractionLab } from "@/features/price-fraction-lab/manifest";
 import { manifest as reserveCalculator } from "@/features/reserve-calculator/manifest";
 import { manifest as resultCodeExplainer } from "@/features/result-code-explainer/manifest";
+import { manifest as scvalCodec } from "@/features/scval-codec/manifest";
 import { manifest as sep10Inspector } from "@/features/sep10-inspector/manifest";
 import { manifest as sep7SignatureVerifier } from "@/features/sep7-signature-verifier/manifest";
 import { manifest as sequenceInspector } from "@/features/sequence-inspector/manifest";
@@ -125,6 +126,7 @@ export const generatedFeatures: FeatureEntry[] = [
   { manifest: priceFractionLab, load: async () => { const mod = await import("@/features/price-fraction-lab/panel"); return mod.default as ComponentType; } },
   { manifest: reserveCalculator, load: async () => { const mod = await import("@/features/reserve-calculator/panel"); return mod.default as ComponentType; } },
   { manifest: resultCodeExplainer, load: async () => { const mod = await import("@/features/result-code-explainer/panel"); return mod.default as ComponentType; } },
+  { manifest: scvalCodec, load: async () => { const mod = await import("@/features/scval-codec/panel"); return mod.default as ComponentType; } },
   { manifest: sep10Inspector, load: async () => { const mod = await import("@/features/sep10-inspector/panel"); return mod.default as ComponentType; } },
   { manifest: sep7SignatureVerifier, load: async () => { const mod = await import("@/features/sep7-signature-verifier/panel"); return mod.default as ComponentType; } },
   { manifest: sequenceInspector, load: async () => { const mod = await import("@/features/sequence-inspector/panel"); return mod.default as ComponentType; } },
