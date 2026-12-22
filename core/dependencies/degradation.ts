@@ -1,5 +1,5 @@
 /**
- * Dependency degradation matrix and fallback behavior (#340).
+ * Dependency degradation matrix and fallback behavior (#340, also closes #539).
  *
  * Utix talks to a handful of things it does not control: Horizon, Soroban RPC,
  * the Freighter extension, Friendbot, remote `stellar.toml` / federation hosts
