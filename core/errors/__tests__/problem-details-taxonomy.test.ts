@@ -13,6 +13,7 @@ import { describe, expect, it } from "vitest";
 import {
   getProblemDefinition,
   horizonToProblemDetails,
+  isProblemCode,
   isProblemRetryable,
   PROBLEM_CODES,
   problemDetailsFromCode,
@@ -412,6 +413,20 @@ describe("#452 — stable problem-details error taxonomy", () => {
         expect([503, 504], `${code} should be 503 or 504`).toContain(
           getProblemDefinition(code).status
         );
+      }
+    });
+  });
+
+  describe("runtime code guard", () => {
+    it("accepts every stable problem code", () => {
+      for (const code of Object.keys(PROBLEM_CODES) as ProblemCode[]) {
+        expect(isProblemCode(code)).toBe(true);
+      }
+    });
+
+    it("rejects unknown or non-string values", () => {
+      for (const value of ["", "not_a_code", "ACCOUNT_NOT_FOUND", null, undefined, 404, {}]) {
+        expect(isProblemCode(value)).toBe(false);
       }
     });
   });

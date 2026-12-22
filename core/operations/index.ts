@@ -1,4 +1,14 @@
 export {
+  DEFAULT_HISTORY_PAGE_SIZE,
+  MAX_HISTORY_PAGE_SIZE,
+  listOperationHistory,
+  type HistoryErrorCode,
+  type OperationHistoryItem,
+  type OperationHistoryPage,
+  type OperationHistoryQuery
+} from "@/core/operations/history";
+
+export {
   DEFAULT_STUCK_AFTER_MS,
   stuckOperations,
   summarizeOperation,
