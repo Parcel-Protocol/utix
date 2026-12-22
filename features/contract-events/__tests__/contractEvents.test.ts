@@ -4,8 +4,10 @@ import {
   DEFAULT_WINDOW,
   MAX_PAGES,
   PAGE_LIMIT,
+  compareContractEvents,
   fetchContractEvents,
-  normalizeEvent
+  normalizeEvent,
+  sortContractEvents
 } from "@/features/contract-events/lib/contractEvents";
 import {
   fromRpcFailure,
@@ -138,5 +140,52 @@ describe("error mapping", () => {
     expect(toContractEventsErrorCode(Object.assign(new Error("x"), { status: 429 }))).toBe("rate_limited");
     expect(toContractEventsErrorCode(Object.assign(new Error("x"), { status: 500 }))).toBe("request_failed");
     expect(toContractEventsErrorCode(null)).toBe("request_failed");
+  });
+});
+
+describe("deterministic event list ordering", () => {
+  const base = normalizeEvent(transferEvent);
+
+  it("sorts by ledger ascending then id for stable event lists", () => {
+    const events = [
+      { ...base, id: "b", ledger: 50, txHash: "tx-b" },
+      { ...base, id: "a", ledger: 50, txHash: "tx-a" },
+      { ...base, id: "c", ledger: 49, txHash: "tx-c" }
+    ];
+
+    expect(sortContractEvents(events).map((event) => `${event.ledger}:${event.id}`)).toEqual([
+      "49:c",
+      "50:a",
+      "50:b"
+    ]);
+  });
+
+  it("uses txHash as a final tie-breaker and keeps the original list untouched", () => {
+    const events = [
+      { ...base, id: "same", ledger: 10, txHash: "z" },
+      { ...base, id: "same", ledger: 10, txHash: "a" }
+    ];
+    const original = [...events];
+
+    const sorted = sortContractEvents(events);
+    expect(sorted.map((event) => event.txHash)).toEqual(["a", "z"]);
+    expect(events).toEqual(original);
+  });
+
+  it("is deterministic across repeated sorts (retry-safe)", () => {
+    const events = [
+      { ...base, id: "evt-3", ledger: 7, txHash: "c" },
+      { ...base, id: "evt-1", ledger: 7, txHash: "a" },
+      { ...base, id: "evt-2", ledger: 6, txHash: "b" }
+    ];
+
+    const once = sortContractEvents(events).map((event) => event.id);
+    const twice = sortContractEvents(sortContractEvents(events)).map((event) => event.id);
+    expect(twice).toEqual(once);
+    expect(compareContractEvents(events[1], events[0])).toBeLessThan(0);
+  });
+
+  it("returns an empty list unchanged", () => {
+    expect(sortContractEvents([])).toEqual([]);
   });
 });
