@@ -555,6 +555,41 @@ export class NotificationStore {
   }
 
   /**
+   * Verifies that notifications for a recipient are retained within the
+   * enforcement window. Returns a list of notifications that have expired
+   * beyond the retention threshold, if any.
+   *
+   * This is useful for auditing and ensuring compliance with data retention
+   * policies. Notifications are considered expired when their age exceeds
+   * the `retentionThresholdMs`; if unspecified, the default stale session
+   * timeout is used.
+   */
+  verifyRetentionEnforcement(recipient: NotificationRecipient, retentionThresholdMs?: number): { expired: Notification[]; stillValid: Notification[] } {
+    if (!isNotificationRecipient(recipient)) {
+      return { expired: [], stillValid: [] };
+    }
+
+    const now = this.now();
+    const threshold = retentionThresholdMs ?? 30 * 24 * 60 * 60 * 1000; // default: 30 days
+    const cutoff = now - threshold;
+    const notifications = this.list(recipient);
+
+    const expired: Notification[] = [];
+    const stillValid: Notification[] = [];
+
+    for (const notification of notifications) {
+      const created = new Date(notification.createdAt).getTime();
+      if (created < cutoff) {
+        expired.push(notification);
+      } else {
+        stillValid.push(notification);
+      }
+    }
+
+    return { expired, stillValid };
+  }
+
+  /**
    * Moves a notification to `read`. Returns `null` when the record is unknown
    * *or* when the lifecycle table refuses the move (an already-read or archived
    * notification), so a double click cannot re-fire the write.

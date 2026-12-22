@@ -2,6 +2,7 @@
  * Maintainer-only, read-only inspection and explicitly confirmed recovery.
  * Delegates execution to WorkerFramework.recoverDeadLetter so original dead
  * letters remain terminal and duplicate requests are idempotent.
+ * (Closes #541.)
  */
 import type { AuthContext } from "@/core/auth/middleware";
 import { hasPermission } from "@/core/auth/types";
