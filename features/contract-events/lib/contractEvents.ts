@@ -63,6 +63,22 @@ export function normalizeEvent(event: RpcEvent): ContractEvent {
   };
 }
 
+/**
+ * Deterministic total order for contract event lists.
+ * Orders by ledger ascending, then event id ascending so retries/merged pages
+ * produce the same list regardless of arrival order.
+ */
+export function compareContractEvents(a: ContractEvent, b: ContractEvent): number {
+  if (a.ledger !== b.ledger) return a.ledger - b.ledger;
+  if (a.id !== b.id) return a.id < b.id ? -1 : 1;
+  if (a.txHash !== b.txHash) return a.txHash < b.txHash ? -1 : 1;
+  return 0;
+}
+
+export function sortContractEvents(events: readonly ContractEvent[]): ContractEvent[] {
+  return [...events].sort(compareContractEvents);
+}
+
 type Step<T> = Result<T, ContractEventsErrorCode>;
 
 async function call<T>(
@@ -153,7 +169,7 @@ function result(
     startLedger,
     endLedger: input.endLedger,
     latestLedger,
-    events,
+    events: sortContractEvents(events),
     truncated
   };
 }
