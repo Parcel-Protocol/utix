@@ -55,6 +55,7 @@ export const generatedPanels: Record<string, ComponentType> = {
   "result-code-explainer": () => import("@/features/result-code-explainer/panel").then((mod) => mod.default as ComponentType),
   "scval-codec": () => import("@/features/scval-codec/panel").then((mod) => mod.default as ComponentType),
   "sep10-inspector": () => import("@/features/sep10-inspector/panel").then((mod) => mod.default as ComponentType),
+  "sep12-fields": () => import("@/features/sep12-fields/panel").then((mod) => mod.default as ComponentType),
   "sep7-signature-verifier": () => import("@/features/sep7-signature-verifier/panel").then((mod) => mod.default as ComponentType),
   "sequence-inspector": () => import("@/features/sequence-inspector/panel").then((mod) => mod.default as ComponentType),
   "signature-verifier": () => import("@/features/signature-verifier/panel").then((mod) => mod.default as ComponentType),
