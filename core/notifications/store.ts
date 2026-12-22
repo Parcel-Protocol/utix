@@ -17,6 +17,34 @@ import {
 
 const STORAGE_PREFIX = "utix:notifications:v1:";
 const PREFERENCES_PREFIX = "utix:notification-preferences:v1:";
+const DEDUPE_PREFIX = "utix:notification-dedupe:v1:";
+const DEFAULT_DEDUPE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const MAX_DEDUPE_RECORDS = 1000;
+
+interface NotificationDedupeRecord {
+  readonly event: NotificationEventType;
+  readonly dedupeKey: string;
+  readonly notificationId: string;
+  readonly recordedAt: number;
+}
+
+function isDedupeRecord(value: unknown, cutoff: number): value is NotificationDedupeRecord {
+  if (!value || typeof value !== "object") return false;
+  const record = value as Partial<NotificationDedupeRecord>;
+  return (
+    isNotificationEvent(record.event) &&
+    typeof record.dedupeKey === "string" &&
+    typeof record.notificationId === "string" &&
+    typeof record.recordedAt === "number" &&
+    Number.isFinite(record.recordedAt) &&
+    record.recordedAt >= cutoff
+  );
+}
+
+export interface NotificationStoreOptions {
+  readonly dedupeTtlMs?: number;
+  readonly now?: () => number;
+}
 
 /** The initial state, taken from the lifecycle table rather than repeated. */
 const INITIAL_STATE = notificationMachine.initial() as NotificationState;
@@ -154,13 +182,45 @@ function parseNotification(value: unknown): Notification | null {
   };
 }
 
+/**
+ * Thrown when `updatePreferences` is given an `expectedVersion` that is no
+ * longer the stored version: another tab or device wrote in between, so the
+ * caller's patch was computed from stale preferences (#271).
+ */
+export class StalePreferencesVersionError extends Error {
+  // Explicit fields, not parameter properties, so Node's type stripping can load this module.
+  readonly recipient: NotificationRecipient;
+  readonly expectedVersion: number;
+  readonly actualVersion: number;
+
+  constructor(recipient: NotificationRecipient, expectedVersion: number, actualVersion: number) {
+    super(
+      `Stale preferences for ${recipient}: expected version ${expectedVersion}, stored version is ${actualVersion}`
+    );
+    this.name = "StalePreferencesVersionError";
+    this.recipient = recipient;
+    this.expectedVersion = expectedVersion;
+    this.actualVersion = actualVersion;
+  }
+}
+
 export class NotificationStore {
   private readonly storage: NotificationStorage;
   private readonly maxEntries: number;
+  private readonly dedupeTtlMs: number;
+  private readonly now: () => number;
 
-  constructor(storage: NotificationStorage = browserStorage(), maxEntries = 50) {
+  constructor(
+    storage: NotificationStorage = browserStorage(),
+    maxEntries = 50,
+    options: NotificationStoreOptions = {}
+  ) {
     this.storage = storage;
     this.maxEntries = Math.max(1, Math.floor(maxEntries));
+    const dedupeTtlMs = options.dedupeTtlMs ?? DEFAULT_DEDUPE_TTL_MS;
+    this.dedupeTtlMs =
+      Number.isFinite(dedupeTtlMs) ? Math.max(0, dedupeTtlMs) : DEFAULT_DEDUPE_TTL_MS;
+    this.now = options.now ?? (() => Date.now());
   }
 
   private key(recipient: NotificationRecipient): string {
@@ -169,6 +229,25 @@ export class NotificationStore {
 
   private prefKey(recipient: NotificationRecipient): string {
     return `${PREFERENCES_PREFIX}${recipient}`;
+  }
+
+  private dedupeKeyFor(recipient: NotificationRecipient): string {
+    return `${DEDUPE_PREFIX}${recipient}`;
+  }
+
+  private readDedupeRecords(recipient: NotificationRecipient): NotificationDedupeRecord[] {
+    const raw = this.storage.getItem(this.dedupeKeyFor(recipient));
+    if (!raw) return [];
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      const cutoff = this.now() - this.dedupeTtlMs;
+      return parsed.filter((record): record is NotificationDedupeRecord =>
+        isDedupeRecord(record, cutoff)
+      );
+    } catch {
+      return [];
+    }
   }
 
   private read(recipient: NotificationRecipient): Notification[] {
@@ -238,16 +317,45 @@ export class NotificationStore {
   }
 
   /**
+   * Only the recipient may change their own preferences. Other edits are audited as
+   * denied and refused, so a workspace or another account cannot silence a recipient.
+   */
+  private assertPreferenceEditor(recipient: NotificationRecipient, actor: NotificationRecipient): void {
+    if (actor === recipient) return;
+    recordAudit({
+      action: "notification_preferences.updated",
+      actor: { kind: "user", id: actor },
+      target: { kind: "notification", id: recipient },
+      outcome: "denied",
+      reason: "unauthorized_preference_edit"
+    });
+    throw new Error(`Preferences for ${recipient} cannot be edited by ${actor}`);
+  }
+
+  /**
    * Updates durable preferences for a recipient and records an audit log.
+   *
+   * Pass `expectedVersion` (the `version` the patch was computed from) to make
+   * the write a compare-and-set: a stale version throws
+   * `StalePreferencesVersionError` instead of silently overwriting a newer write.
    */
   updatePreferences(
     recipient: NotificationRecipient,
-    patch: Partial<Omit<NotificationPreferences, "recipient" | "mandatoryAlertsAlwaysDeliver">>
+    patch: Partial<Omit<NotificationPreferences, "recipient" | "mandatoryAlertsAlwaysDeliver">>,
+    actorOrOptions: NotificationRecipient | { readonly expectedVersion?: number } = recipient,
+    options: { readonly expectedVersion?: number } = {}
   ): NotificationPreferences {
     if (!isNotificationRecipient(recipient)) {
       throw new Error(`Invalid notification recipient: ${String(recipient)}`);
     }
+    const actor = typeof actorOrOptions === "string" ? actorOrOptions : recipient;
+    const expectedVersion =
+      typeof actorOrOptions === "string" ? options.expectedVersion : actorOrOptions.expectedVersion;
+    this.assertPreferenceEditor(recipient, actor);
     const current = this.getPreferences(recipient);
+    if (expectedVersion !== undefined && expectedVersion !== current.version) {
+      throw new StalePreferencesVersionError(recipient, expectedVersion, current.version);
+    }
     const updated: NotificationPreferences = {
       recipient,
       muted: typeof patch.muted === "boolean" ? patch.muted : current.muted,
@@ -286,10 +394,14 @@ export class NotificationStore {
   /**
    * Resets preferences to factory defaults.
    */
-  resetPreferences(recipient: NotificationRecipient): NotificationPreferences {
+  resetPreferences(
+    recipient: NotificationRecipient,
+    actor: NotificationRecipient = recipient
+  ): NotificationPreferences {
     if (!isNotificationRecipient(recipient)) {
       throw new Error(`Invalid notification recipient: ${String(recipient)}`);
     }
+    this.assertPreferenceEditor(recipient, actor);
     const defaults = createDefaultPreferences(recipient);
     this.storage.removeItem(this.prefKey(recipient));
 
@@ -350,6 +462,11 @@ export class NotificationStore {
       (notification) => notification.event === input.event && notification.dedupeKey === dedupeKey
     );
     if (duplicate) return duplicate;
+    const dedupeRecords = this.readDedupeRecords(input.recipient);
+    const recordedDuplicate = dedupeRecords.find(
+      (record) => record.event === input.event && record.dedupeKey === dedupeKey
+    );
+    if (recordedDuplicate) return null;
 
     const isMandatory = this.isMandatoryAlert(input);
     const preferences = this.getPreferences(input.recipient);
@@ -416,6 +533,16 @@ export class NotificationStore {
     };
 
     this.write(input.recipient, [notification, ...existing]);
+    const nextDedupeRecords = [
+      ...dedupeRecords,
+      {
+        event: input.event,
+        dedupeKey,
+        notificationId: notification.id,
+        recordedAt: this.now()
+      }
+    ].slice(-MAX_DEDUPE_RECORDS);
+    this.storage.setItem(this.dedupeKeyFor(input.recipient), JSON.stringify(nextDedupeRecords));
     recordAudit({
       action: "notification.published",
       actor: { kind: "user", id: input.recipient },
@@ -425,6 +552,41 @@ export class NotificationStore {
       reason: notification.dedupeKey
     });
     return notification;
+  }
+
+  /**
+   * Verifies that notifications for a recipient are retained within the
+   * enforcement window. Returns a list of notifications that have expired
+   * beyond the retention threshold, if any.
+   *
+   * This is useful for auditing and ensuring compliance with data retention
+   * policies. Notifications are considered expired when their age exceeds
+   * the `retentionThresholdMs`; if unspecified, the default stale session
+   * timeout is used.
+   */
+  verifyRetentionEnforcement(recipient: NotificationRecipient, retentionThresholdMs?: number): { expired: Notification[]; stillValid: Notification[] } {
+    if (!isNotificationRecipient(recipient)) {
+      return { expired: [], stillValid: [] };
+    }
+
+    const now = this.now();
+    const threshold = retentionThresholdMs ?? 30 * 24 * 60 * 60 * 1000; // default: 30 days
+    const cutoff = now - threshold;
+    const notifications = this.list(recipient);
+
+    const expired: Notification[] = [];
+    const stillValid: Notification[] = [];
+
+    for (const notification of notifications) {
+      const created = new Date(notification.createdAt).getTime();
+      if (created < cutoff) {
+        expired.push(notification);
+      } else {
+        stillValid.push(notification);
+      }
+    }
+
+    return { expired, stillValid };
   }
 
   /**
@@ -477,5 +639,6 @@ export class NotificationStore {
       });
     }
     this.storage.removeItem(this.key(recipient));
+    this.storage.removeItem(this.dedupeKeyFor(recipient));
   }
 }

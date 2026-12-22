@@ -22,6 +22,9 @@ import {
   type IdempotencyRecord,
   type IdempotencyStore
 } from "@/core/idempotency/idempotency";
+import type { AuthContext } from "@/core/auth/middleware";
+import { hasPermission, type Permission } from "@/core/auth/types";
+import { validateJobInput } from "@/core/workers/job-input";
 import { applyTransition, type LifecycleErrorCode } from "@/core/lifecycle/lifecycle";
 import { workerJobMachine } from "@/core/lifecycle/records";
 import {
@@ -60,6 +63,34 @@ export interface JobPayload {
   /** Serializable failure context — code plus message, never secrets. */
   lastError?: { code: string; message: string };
   readonly correlationId: string;
+  /**
+   * Last progress marker the handler saved with `context.saveCheckpoint()`
+   * (#334). Kept across failed attempts and manual retries so the next attempt
+   * resumes instead of starting over.
+   */
+  checkpoint?: unknown;
+  /** Set on a job created by `recoverDeadLetter`: the dead letter it replaces. */
+  readonly recoveredFrom?: string;
+  /** Set on a dead letter once it has been recovered: the replacement job id. */
+  recoveredBy?: string;
+}
+
+/** Why `recoverDeadLetter` refused (#334). */
+export type DeadLetterRecoveryCode =
+  | "unauthorized"
+  | "unknown_job"
+  | "not_dead_lettered"
+  | "unregistered";
+
+/** The permission `recoverDeadLetter` requires. */
+export const DEAD_LETTER_RECOVERY_PERMISSION: Permission = "admin:recovery";
+
+export interface RecoverDeadLetterOptions {
+  /**
+   * Start the replacement from the dead letter's last checkpoint (default), or
+   * from scratch when the checkpoint itself is suspect.
+   */
+  resume?: boolean;
 }
 
 export interface JobInput {
@@ -101,6 +132,18 @@ export interface WorkerContext {
    * bail at the next checkpoint.
    */
   signal: AbortSignal;
+  /**
+   * The progress marker saved by an earlier attempt, or `undefined` on a fresh
+   * job (#334). A resumable handler starts from here.
+   */
+  checkpoint: unknown;
+  /**
+   * Records progress so a later attempt (a retry, a manual retry, or a
+   * recovered dead letter) can resume. The value must be JSON-serializable; it
+   * is stored as a deep copy, so later mutation by the handler has no effect.
+   * Throws a `TypeError` for values JSON cannot represent.
+   */
+  saveCheckpoint(value: unknown): void;
 }
 
 export type JobHandler = (
@@ -219,8 +262,12 @@ export interface WorkerFramework {
   /**
    * The high-risk write path: enqueues under an idempotency key so a retried
    * submission replays the original job instead of creating a duplicate.
+   *
+   * When the framework was created with `gates`, the matching gate is checked
+   * before idempotency and quota. A full gate returns `backpressure_full`
+   * immediately without spending quota or recording an idempotency claim.
    */
-  submit(input: JobInput): Result<SubmitResult, IdempotencyErrorCode | QuotaErrorCode>;
+  submit(input: JobInput): Result<SubmitResult, IdempotencyErrorCode | QuotaErrorCode | "backpressure_full" | "invalid_job_input">;
   /** The quota store `submit()` charges. */
   quota(): QuotaStore;
   /** The idempotency records this framework has persisted. */
@@ -266,6 +313,26 @@ export interface WorkerFramework {
    * code the lifecycle table returns — instead of silently running again.
    */
   retryJob(id: string): Result<JobPayload, JobTransitionCode>;
+  /**
+   * Brings a dead letter back as a new queued job (#334). Requires
+   * `admin:recovery`.
+   *
+   * `dead_lettered` stays terminal in the lifecycle table, so the original job
+   * is never revived: it keeps its status and failure context for audit and
+   * gains `recoveredBy`. The replacement has a fresh attempt budget, the same
+   * operation, params, dedupe key and correlation id, `recoveredFrom` pointing
+   * back, and (unless `resume: false`) the dead letter's last checkpoint.
+   *
+   * Recovering the same dead letter again returns the existing replacement, so
+   * a retried recovery request never creates two jobs. A dead letter whose
+   * handler is still unregistered is refused, because it would dead-letter
+   * again immediately.
+   */
+  recoverDeadLetter(
+    id: string,
+    auth: AuthContext,
+    options?: RecoverDeadLetterOptions
+  ): Result<JobPayload, DeadLetterRecoveryCode>;
   deadLetter(id: string): Result<JobPayload, JobTransitionCode>;
   /** Asks the lifecycle table whether `event` is legal for a job in `status`. */
   canTransition(status: string, event: string): Result<true, JobTransitionCode>;
@@ -289,6 +356,19 @@ function errorCodeOf(error: unknown): string {
   return error instanceof Error ? error.name : "unknown";
 }
 
+/**
+ * Deep-copies a checkpoint through JSON, which is also what enforces that it is
+ * serializable. `undefined` means "no checkpoint" and passes through.
+ */
+function cloneCheckpoint(value: unknown): unknown {
+  if (value === undefined) return undefined;
+  const encoded = JSON.stringify(value);
+  if (encoded === undefined) {
+    throw new TypeError("Checkpoint must be JSON-serializable");
+  }
+  return JSON.parse(encoded) as unknown;
+}
+
 function findingDedupe(jobs: Map<string, JobPayload>, key: string): JobPayload | undefined {
   for (const job of jobs.values()) {
     if (job.dedupeKey === key && (job.status === "queued" || job.status === "retrying")) {
@@ -301,6 +381,38 @@ function findingDedupe(jobs: Map<string, JobPayload>, key: string): JobPayload |
 export interface WorkerFrameworkOptions {
   /** Quota store charged by `submit()`. Defaults to an isolated in-memory one. */
   quota?: QuotaStore;
+  /**
+   * Bounded-queue backpressure gates for expensive background operations.
+   *
+   * When an `enqueue` (or `submit`) call arrives, each gate is checked in order
+   * against the job's `operation`. The first gate whose label is a prefix of the
+   * operation handles the call; if the gate is full it returns
+   * `backpressure_full` and the job is never enqueued.
+   *
+   * Gates are optional and purely additive: a framework with no gates behaves
+   * exactly as before. Existing callers that never set this option are unaffected.
+   *
+   * Usage:
+   * ```ts
+   * const gates: BoundedEnqueueGate[] = [];
+   * const framework = createWorkerFramework({}, { gates });
+   * // The gate counts this framework's jobs, so it is created second.
+   * gates.push(createBoundedEnqueueGate(framework, {
+   *   label: "analytics",
+   *   maxConcurrent: 4
+   * }));
+   * ```
+   *
+   * Operational notes:
+   * - Gates are evaluated before the idempotency and quota checks in `submit()`,
+   *   so a rejected job never spends quota.
+   * - A gate refusal returns `backpressure_full` from `submit` (and from the
+   *   gate's own `enqueue`), distinguishable from a quota or idempotency
+   *   failure. `framework.enqueue` is not gated.
+   * - Removing a gate from the options array on the next framework instance
+   *   restores unbounded behaviour with no state migration required.
+   */
+  gates?: import("@/core/workers/backpressure").BoundedEnqueueGate[];
 }
 
 export function createWorkerFramework(
@@ -322,6 +434,20 @@ export function createWorkerFramework(
   const inFlightSet = new Set<Promise<void>>();
   const idempotencyStore = createIdempotencyStore({ ttlMs: mergedPolicy.idempotencyTtlMs });
   const quotaStore = options.quota ?? createQuotaStore({ storage: createMemoryQuotaStorage() });
+
+  /**
+   * Returns the first configured gate whose label prefix matches `operation`,
+   * or `undefined` when no gate covers the operation.
+   *
+   * Gate lookup is O(g) where g is the number of gates (typically 1–3).
+   * It is intentionally a separate helper rather than inlined in `enqueue` so
+   * the gate path stays readable and testable without reading the full enqueue
+   * body.
+   */
+  function findGate(operation: string) {
+    if (!options.gates || options.gates.length === 0) return undefined;
+    return options.gates.find((gate) => operation.startsWith(gate.label()));
+  }
 
   /**
    * The only place a job's status changes. Anything the `worker_job` table does
@@ -442,7 +568,11 @@ export function createWorkerFramework(
     const context: WorkerContext = {
       correlationId: job.correlationId,
       attempt: job.attempts,
-      signal: controller.signal
+      signal: controller.signal,
+      checkpoint: cloneCheckpoint(job.checkpoint),
+      saveCheckpoint(value: unknown): void {
+        job.checkpoint = cloneCheckpoint(value);
+      }
     };
 
     try {
@@ -565,7 +695,29 @@ export function createWorkerFramework(
       return job;
     },
 
-    submit(input: JobInput): Result<SubmitResult, IdempotencyErrorCode | QuotaErrorCode> {
+    submit(input: JobInput): Result<SubmitResult, IdempotencyErrorCode | QuotaErrorCode | "backpressure_full" | "invalid_job_input"> {
+      // ── Backpressure gate check ────────────────────────────────────────────
+      // When the framework has a gate covering this operation, we check capacity
+      // before creating an idempotency claim or spending quota.
+      //
+      // Design note: we call `gate.stats()` + live count rather than
+      // `gate.enqueue()` here. The gate was designed as an external facade that
+      // calls `framework.enqueue()` itself; calling it from inside `submit()`
+      // would create a double-enqueue. Instead, `submit` reads the gate's
+      // current live count and refuses early when the gate is full. The gate's
+      // own `enqueue()` (used by callers who bypass `submit`) is the other path
+      // and handles `drop_oldest` eviction. `submit` always uses reject semantics
+      // because idempotency keys require deterministic outcomes.
+      //
+      // Replays are exempt: if we already have a completed record for this key
+      // the job was already enqueued; it either succeeded or is still live, and
+      // the gate's live count already includes it.
+      //
+      // Malformed input is refused before it can reach a gate, the quota or the
+      // idempotency digest (#333). The detail names the first violation.
+      const violation = validateJobInput(input);
+      if (violation) return err("invalid_job_input", violation);
+
       const begun = idempotencyStore.begin({
         key: input.idempotencyKey,
         operation: "worker.enqueue",
@@ -590,6 +742,19 @@ export function createWorkerFramework(
           return err("idempotency_not_found");
         }
         return ok({ job, replayed: true, record: recorded });
+      }
+
+      // The gate is checked after the replay branch, so retrying a submission
+      // that was already admitted is answered even while the gate is full. A
+      // dedupe match adds no job, so it needs no free slot either.
+      const gate = findGate(input.operation);
+      if (gate && !(input.dedupeKey && findingDedupe(jobs, input.dedupeKey))) {
+        const { live, maxConcurrent } = gate.stats();
+        if (live >= maxConcurrent) {
+          // Released so the same key can be retried once a slot opens.
+          idempotencyStore.abandon(input.idempotencyKey!);
+          return err("backpressure_full");
+        }
       }
 
       // A replay above is free; only a submission that creates a job is charged.
@@ -634,6 +799,9 @@ export function createWorkerFramework(
       const due = [...jobs.values()].filter((job) => isDue(job, now));
 
       for (const job of due) {
+        // An earlier handler in this pass may have dead-lettered this job, for
+        // example by enqueueing through a `drop_oldest` gate.
+        if (!isDue(job, now)) continue;
         summary.ran += 1;
         const settled = runJob(job);
         // An async handler has not finished yet, so its outcome is counted when
@@ -662,7 +830,10 @@ export function createWorkerFramework(
       const inherited = [...jobs.values()].filter((job) => job.status === "running");
       const counted = new Set<string>();
 
+      const started: JobPayload[] = [];
       for (const job of due) {
+        if (!isDue(job, now)) continue;
+        started.push(job);
         summary.ran += 1;
         counted.add(job.id);
         const settled = runJob(job);
@@ -672,7 +843,7 @@ export function createWorkerFramework(
       // Await every handler still running, not only the ones this call started.
       await Promise.all([...inFlightSet]);
 
-      for (const job of due) bumpSummary(summary, job);
+      for (const job of started) bumpSummary(summary, job);
       for (const job of inherited) {
         if (counted.has(job.id)) continue;
         counted.add(job.id);
@@ -799,6 +970,54 @@ export function createWorkerFramework(
       return ok(job);
     },
 
+    recoverDeadLetter(
+      id: string,
+      auth: AuthContext,
+      options: RecoverDeadLetterOptions = {}
+    ): Result<JobPayload, DeadLetterRecoveryCode> {
+      if (!hasPermission(auth.role, DEAD_LETTER_RECOVERY_PERMISSION)) return err("unauthorized");
+      const deadLetter = jobs.get(id);
+      if (!deadLetter) return err("unknown_job");
+      if (deadLetter.status !== "dead_lettered") return err("not_dead_lettered");
+
+      if (deadLetter.recoveredBy) {
+        const existing = jobs.get(deadLetter.recoveredBy);
+        if (existing) return ok(existing);
+      }
+      if (!registrations.has(deadLetter.operation)) return err("unregistered");
+
+      const replacement: JobPayload = {
+        id: newCorrelationId(),
+        operation: deadLetter.operation,
+        params: { ...deadLetter.params },
+        dedupeKey: deadLetter.dedupeKey,
+        maxAttempts: deadLetter.maxAttempts,
+        attempts: 0,
+        status: workerJobMachine.initial() as JobStatus,
+        enqueuedAt: new Date().toISOString(),
+        correlationId: deadLetter.correlationId,
+        recoveredFrom: deadLetter.id,
+        ...(options.resume !== false && deadLetter.checkpoint !== undefined
+          ? { checkpoint: cloneCheckpoint(deadLetter.checkpoint) }
+          : {})
+      };
+      jobs.set(replacement.id, replacement);
+      deadLetter.recoveredBy = replacement.id;
+      emitTelemetry({
+        op: "worker.recovered",
+        actorType: "user",
+        result: "success",
+        correlationId: deadLetter.correlationId,
+        payload: {
+          operation: deadLetter.operation,
+          from: deadLetter.id,
+          to: replacement.id,
+          resumed: replacement.checkpoint !== undefined
+        }
+      });
+      return ok(replacement);
+    },
+
     deadLetter(id: string): Result<JobPayload, JobTransitionCode> {
       const job = jobs.get(id);
       if (!job) return err("unknown_state");
@@ -832,6 +1051,13 @@ export function createWorkerFramework(
       idempotencyStore.reset();
       // A shared quota store belongs to the caller; only an owned one is cleared.
       if (!options.quota) quotaStore.reset();
+      // Reset gate counters so a test that calls reset() starts with a clean
+      // gate state. Gates are owned by the caller when passed via options.gates,
+      // but their counters are scoped to this framework's job map, so resetting
+      // the map without resetting the counters would leave stale stats.
+      if (options.gates) {
+        for (const gate of options.gates) gate.reset();
+      }
     }
   };
 

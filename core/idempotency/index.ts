@@ -17,3 +17,32 @@ export {
   type IdempotentOutcome,
   type WithIdempotencyRequest
 } from "@/core/idempotency/idempotency";
+export {
+  DUPLICATE_SUBMISSION_PERMISSION,
+  authorizeSubmission,
+  runAbandonAndRetryScenario,
+  runConcurrentExpiryRaceScenario,
+  runConflictingSubmissionScenario,
+  runCrossOperationConflictScenario,
+  runDuplicateSubmissionRetry,
+  runDuplicateSubmissionScenario,
+  runMixedActorRaceScenario,
+  runStaggeredDuplicateWavesScenario,
+  type AbandonAndRetryReport,
+  type AbandonAndRetryRequest,
+  type ConcurrentExpiryRaceReport,
+  type ConcurrentExpiryRaceRequest,
+  type ConflictingSubmissionReport,
+  type ConflictingSubmissionRequest,
+  type CrossOperationConflictReport,
+  type CrossOperationConflictRequest,
+  type DuplicateSubmissionReport,
+  type DuplicateSubmissionRequest,
+  type DuplicateSubmissionRetryReport,
+  type DuplicateSubmissionRetryRequest,
+  type MixedActorRaceReport,
+  type StaggeredWaveScenarioReport,
+  type StaggeredWaveScenarioRequest,
+  type SubmissionActor,
+  type SubmissionAuthorizationErrorCode
+} from "@/core/idempotency/duplicate-submission";

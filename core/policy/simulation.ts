@@ -33,7 +33,9 @@ export class PolicySimulator {
         ? new Date(options.now).toISOString()
         : new Date().toISOString();
 
-    const simulationId = `sim-${policy.id}-v${policy.version}-${Date.now().toString(16)}`;
+    // Derive the id from the injected evaluation time. Retrying the same dry
+    // run against the same snapshot can therefore be compared byte-for-byte.
+    const simulationId = `sim-${policy.id}-v${policy.version}-${new Date(timestamp).getTime().toString(16)}`;
     const sideEffects: SimulationSideEffect[] = [];
     const affectedRecordIds = new Set<string>();
 
@@ -157,6 +159,54 @@ export class PolicySimulator {
             afterValue: rateLimit
           });
         }
+      } else if (record.type === "job") {
+        const retries = Number(record.attributes.retries ?? 0);
+        const maxRetries = policy.parameters?.maxJobRetries;
+        if (typeof maxRetries === "number" && retries > maxRetries) {
+          recordAffected = true;
+          sideEffects.push({
+            ruleId: "max_job_retries",
+            targetId: record.id,
+            entityType: "job",
+            severity: "high",
+            impactType: "threshold_breach",
+            description: `Job retry count (${retries}) exceeds proposed max retries (${maxRetries})`,
+            beforeValue: retries,
+            afterValue: maxRetries
+          });
+        }
+
+        const runtimeMs = Number(record.attributes.runtimeMs ?? 0);
+        const maxRuntimeMs = policy.parameters?.maxJobRuntimeMs;
+        if (typeof maxRuntimeMs === "number" && runtimeMs > maxRuntimeMs) {
+          recordAffected = true;
+          sideEffects.push({
+            ruleId: "max_job_runtime_ms",
+            targetId: record.id,
+            entityType: "job",
+            severity: "medium",
+            impactType: "threshold_breach",
+            description: `Job runtime (${runtimeMs}ms) exceeds proposed limit (${maxRuntimeMs}ms)`,
+            beforeValue: runtimeMs,
+            afterValue: maxRuntimeMs
+          });
+        }
+
+        const jobKind = typeof record.attributes.kind === "string" ? record.attributes.kind : undefined;
+        const disallowedJobKinds = policy.parameters?.disallowedJobKinds ?? [];
+        if (jobKind && disallowedJobKinds.includes(jobKind)) {
+          recordAffected = true;
+          sideEffects.push({
+            ruleId: "disallowed_job_kinds",
+            targetId: record.id,
+            entityType: "job",
+            severity: "critical",
+            impactType: "operation_disallowed",
+            description: `Job kind "${jobKind}" is disallowed under proposed policy`,
+            beforeValue: jobKind,
+            afterValue: "BLOCKED"
+          });
+        }
       }
 
       // Check explicit rules marked on policy
@@ -257,7 +307,23 @@ export class PolicySimulator {
     if (overallRiskLevel === "critical") {
       recommendedAction = "block";
     } else if (overallRiskLevel === "high") {
-      recommendedAction = "proceed_with_caution";
+      if (options?.strictMode) {
+        recommendedAction = "block";
+        gatingReasons.push("Strict mode blocks high-risk policy changes");
+      } else {
+        recommendedAction = "proceed_with_caution";
+      }
+    }
+
+    const maxSideEffects = options?.maxSideEffects;
+    const boundedSideEffects =
+      typeof maxSideEffects === "number" && Number.isFinite(maxSideEffects) && maxSideEffects >= 0
+        ? sideEffects.slice(0, Math.floor(maxSideEffects))
+        : sideEffects;
+    if (boundedSideEffects.length < sideEffects.length) {
+      operationalWarnings.push(
+        `Side effects preview truncated to ${boundedSideEffects.length} of ${sideEffects.length} detected effects.`
+      );
     }
 
     const entitySummaries: AffectedEntitySummary[] = Object.entries(byTypeCounts).map(
@@ -278,7 +344,7 @@ export class PolicySimulator {
       totalEvaluated: targetRecords.length,
       totalAffected: affectedRecordIds.size,
       entitySummaries,
-      sideEffects,
+      sideEffects: boundedSideEffects,
       rollbackConstraints,
       operationalWarnings,
       executionPlan: {

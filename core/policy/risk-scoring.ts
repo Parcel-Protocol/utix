@@ -67,40 +67,94 @@ const DEFAULT_CONFIG: RiskScoringConfig = {
   },
 };
 
+const STELLAR_SECRET_SEED_PATTERN = /\bS[A-Z2-7]{55}\b/g;
+
+export interface RiskScoringActor {
+  readonly role: 'maintainer' | 'organizer' | 'reviewer' | 'attendee' | 'anonymous';
+  readonly id?: string;
+}
+
+export interface SanitizedRiskAssessment {
+  readonly level: RiskLevel;
+  readonly explanation: string;
+  readonly signalsCount: number;
+  readonly assessedAt: string;
+  readonly isSanitized: true;
+}
+
+/** Validates threshold monotonicity: 0 <= medium < high < critical <= 100. */
+export function isValidRiskScoringConfig(config: RiskScoringConfig): boolean {
+  if (!config || !config.thresholds) return false;
+  const { medium, high, critical } = config.thresholds;
+  return (
+    Number.isFinite(medium) &&
+    Number.isFinite(high) &&
+    Number.isFinite(critical) &&
+    medium >= 0 &&
+    medium < high &&
+    high < critical &&
+    critical <= 100
+  );
+}
+
+function sanitizeContextValue(value: unknown): string {
+  return String(value).replace(STELLAR_SECRET_SEED_PATTERN, '[REDACTED]');
+}
+
 /**
- * Evaluate risk signals and produce an explainable assessment.
+ * Evaluate risk signals and produce an explainable assessment (#276, #572).
+ *
+ * Complexity:
+ * - Time: O(N + F log F) where N = signals.length and F <= N is unique fired signals.
+ * - Space: O(F) for the deduplication Map and sorted signal breakdown.
  */
 export function assessRisk(
   signals: RiskSignalInput[],
   config: RiskScoringConfig = DEFAULT_CONFIG,
 ): RiskAssessment {
-  const firedSignals: RiskSignal[] = [];
-  let totalScore = 0;
+  const effectiveConfig = isValidRiskScoringConfig(config) ? config : DEFAULT_CONFIG;
+  const deduped = new Map<string, RiskSignal>();
 
   for (const signal of signals) {
     if (!signal.fired) continue;
 
-    const score = Math.min(signal.maxScore, 100);
-    totalScore += score;
+    // Clamp each contribution to [0, 100] so negative/NaN weights can never reduce risk
+    const score =
+      Number.isFinite(signal.maxScore) && signal.maxScore > 0
+        ? Math.min(signal.maxScore, 100)
+        : 0;
 
-    // Build explanation from context
+    // Build explanation from context, replacing all occurrences and scrubbing secret seeds
     let explanation = signal.explanation;
     if (signal.context) {
       for (const [key, value] of Object.entries(signal.context)) {
-        explanation = explanation.replace(`{${key}}`, String(value));
+        explanation = explanation.replaceAll(`{${key}}`, sanitizeContextValue(value));
       }
     }
+    explanation = explanation.replace(STELLAR_SECRET_SEED_PATTERN, '[REDACTED]');
 
-    firedSignals.push({
-      id: signal.id,
-      name: signal.name,
-      score,
-      explanation,
-    });
+    const existing = deduped.get(signal.id);
+    if (!existing || score > existing.score) {
+      deduped.set(signal.id, {
+        id: signal.id,
+        name: signal.name,
+        score,
+        explanation,
+      });
+    }
+  }
+
+  const firedSignals = Array.from(deduped.values()).sort(
+    (left, right) => right.score - left.score || left.id.localeCompare(right.id)
+  );
+
+  let totalScore = 0;
+  for (const signal of firedSignals) {
+    totalScore += signal.score;
   }
 
   const clampedScore = Math.min(totalScore, 100);
-  const level = getRiskLevel(clampedScore, config);
+  const level = getRiskLevel(clampedScore, effectiveConfig);
   const explanation = buildExplanation(clampedScore, level, firedSignals);
 
   return {
@@ -109,6 +163,35 @@ export function assessRisk(
     signals: firedSignals,
     explanation,
     assessedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Role-scoped risk assessment (#572).
+ * Privileged actors receive full signal breakdowns and scores; unprivileged or
+ * malformed actors fail closed to a sanitized risk level summary.
+ */
+export function assessRiskAuthorized(
+  signals: RiskSignalInput[],
+  actor: RiskScoringActor,
+  config: RiskScoringConfig = DEFAULT_CONFIG,
+): RiskAssessment | SanitizedRiskAssessment {
+  const assessment = assessRisk(signals, config);
+  const hasValidIdentity = actor != null && (actor.id === undefined || actor.id.trim().length > 0);
+  const isPrivileged =
+    hasValidIdentity &&
+    (actor.role === 'maintainer' || actor.role === 'organizer' || actor.role === 'reviewer');
+
+  if (isPrivileged) {
+    return assessment;
+  }
+
+  return {
+    level: assessment.level,
+    explanation: `Risk assessment completed with level '${assessment.level}'.`,
+    signalsCount: assessment.signals.length,
+    assessedAt: assessment.assessedAt,
+    isSanitized: true,
   };
 }
 

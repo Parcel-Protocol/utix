@@ -137,14 +137,33 @@ function browserStorage(): IdempotencyStorage {
   return new MemoryStorage();
 }
 
-/** Sorted-key JSON, so `{a:1,b:2}` and `{b:2,a:1}` hash identically. */
+/**
+ * Sorted-key JSON, so `{a:1,b:2}` and `{b:2,a:1}` hash identically.
+ *
+ * Total over any input: a BigInt is written with its `n` suffix and a cycle as
+ * `#cycle`. Neither token is valid JSON, so neither collides with a JSON value,
+ * and every input `JSON.stringify` accepts keeps its previous form. Tracking
+ * only the current path (not every visited node) keeps shared, acyclic
+ * references expanded as before. O(n) time, O(depth) extra space.
+ */
 export function canonicalize(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
-  if (Array.isArray(value)) return `[${value.map(canonicalize).join(",")}]`;
-  const entries = Object.entries(value as Record<string, unknown>)
-    .filter(([, entry]) => entry !== undefined)
-    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
-  return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${canonicalize(entry)}`).join(",")}}`;
+  const path = new Set<object>();
+  const visit = (node: unknown): string => {
+    if (typeof node === "bigint") return `${node}n`;
+    if (node === null || typeof node !== "object") return JSON.stringify(node) ?? "null";
+    if (path.has(node)) return "#cycle";
+    path.add(node);
+    const body = Array.isArray(node)
+      ? `[${node.map(visit).join(",")}]`
+      : `{${Object.entries(node as Record<string, unknown>)
+          .filter(([, entry]) => entry !== undefined)
+          .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+          .map(([key, entry]) => `${JSON.stringify(key)}:${visit(entry)}`)
+          .join(",")}}`;
+    path.delete(node);
+    return body;
+  };
+  return visit(value);
 }
 
 /** FNV-1a over the canonical form. A digest, not a signature. */
@@ -239,6 +258,20 @@ export function createIdempotencyStore(options: IdempotencyOptions = {}): Idempo
   }
 
   const knownKeys = new Set<string>();
+  // Bounded LRU tombstone set of recently expired keys so concurrent late
+  // retries after expiry all receive `idempotency_key_expired` instead of
+  // silently reclaiming the key after the first caller deletes it.
+  const MAX_EXPIRED_TOMBSTONES = 1_024;
+  const expiredKeys = new Set<string>();
+
+  function recordExpiredKey(key: string): void {
+    expiredKeys.delete(key);
+    expiredKeys.add(key);
+    if (expiredKeys.size > MAX_EXPIRED_TOMBSTONES) {
+      const oldest = expiredKeys.keys().next().value as string | undefined;
+      if (oldest !== undefined) expiredKeys.delete(oldest);
+    }
+  }
 
   function claim(request: BeginRequest): IdempotencyRecord {
     const startedAt = now();
@@ -279,6 +312,15 @@ export function createIdempotencyStore(options: IdempotencyOptions = {}): Idempo
 
       const existing = read<T>(request.key);
       if (!existing) {
+        if (expiredKeys.has(request.key)) {
+          telemetry(
+            "idempotency.rejected",
+            { operation: request.operation, key: request.key },
+            "failure",
+            "idempotency_key_expired"
+          );
+          return err("idempotency_key_expired");
+        }
         const record = claim(request) as IdempotencyRecord<T>;
         telemetry("idempotency.claimed", { operation: record.operation, key: record.key }, "success");
         return ok({ replay: false, record });
@@ -288,6 +330,8 @@ export function createIdempotencyStore(options: IdempotencyOptions = {}): Idempo
       // either duplicate the side effect or hide the gap.
       if (Date.parse(existing.expiresAt) <= now()) {
         remove(existing.key);
+        knownKeys.delete(existing.key);
+        recordExpiredKey(existing.key);
         telemetry(
           "idempotency.rejected",
           { operation: existing.operation, key: existing.key },
@@ -390,6 +434,8 @@ export function createIdempotencyStore(options: IdempotencyOptions = {}): Idempo
       if (!record) return err("idempotency_not_found");
       if (Date.parse(record.expiresAt) <= now()) {
         remove(record.key);
+        knownKeys.delete(record.key);
+        recordExpiredKey(record.key);
         return err("idempotency_key_expired");
       }
       return ok(record);
@@ -401,6 +447,7 @@ export function createIdempotencyStore(options: IdempotencyOptions = {}): Idempo
         if (Date.parse(record.expiresAt) <= at) {
           remove(record.key);
           knownKeys.delete(record.key);
+          recordExpiredKey(record.key);
           dropped += 1;
         }
       }
@@ -417,6 +464,7 @@ export function createIdempotencyStore(options: IdempotencyOptions = {}): Idempo
     reset(): void {
       for (const record of all()) remove(record.key);
       knownKeys.clear();
+      expiredKeys.clear();
     }
   };
 }

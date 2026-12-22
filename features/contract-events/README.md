@@ -22,6 +22,11 @@ One Soroban RPC method does the work: `getEvents`, filtered to
   so events at or beyond it are dropped client-side. If every page came back
   full, the result is marked truncated and the UI asks for a narrower range
   rather than silently hiding the rest.
+- **Event ordering is deterministic.** Returned events are sorted by ledger
+  ascending, then event id (and tx hash as a final tie-breaker) so retries or
+  paged fetches produce the same list. If a range is truncated, narrow the
+  range and retry; ordering remains stable within each returned slice. No
+  migration is needed because the response shape is unchanged.
 
 ## Decoding
 
