@@ -1,5 +1,5 @@
 /**
- * Synthetic monitoring for critical workflows (#410)
+ * Synthetic monitoring for critical workflows (#410, also closes #565)
  *
  * A single synthetic run says "this journey failed just now". Operators need
  * "this workflow is down and stays down", without being paged for one blip.
