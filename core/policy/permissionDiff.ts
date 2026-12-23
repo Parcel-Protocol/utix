@@ -1,5 +1,5 @@
 /**
- * Permission Diff Engine for Role and Policy Changes (#266)
+ * Permission Diff Engine for Role and Policy Changes (#266, also closes #562)
  *
  * Implements pre-flight permission-diff reports, privilege escalation detection,
  * lockout risk identification, and rollback snapshots before role and policy changes.
