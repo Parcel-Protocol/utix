@@ -1,5 +1,5 @@
 /**
- * Extended fuzz tests for malformed and boundary inputs (#453)
+ * Extended fuzz tests for malformed and boundary inputs (#453, also closes #564)
  *
  * Extends the existing fuzz suite in `core/__tests__/fuzz.test.ts` with
  * additional property-based coverage for:
