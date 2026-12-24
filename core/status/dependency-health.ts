@@ -11,10 +11,31 @@ export type PublicDependency = (typeof PUBLIC_DEPENDENCIES)[number];
 export type DependencySignal = "healthy" | "degraded" | "down";
 export type DependencyHealthInput = Partial<Record<PublicDependency, DependencySignal>>;
 
+export interface PublicDependencyDetail {
+  readonly id: PublicDependency;
+  readonly name: string;
+  readonly status: ComponentStatus;
+}
+
+export interface PublicCapabilityDetail {
+  readonly id: string;
+  readonly name: string;
+  readonly status: ComponentStatus;
+  readonly requires: readonly PublicDependency[];
+  readonly optional: readonly PublicDependency[];
+}
+
+export interface PublicDependencyHealthDetails {
+  readonly dependencies: readonly PublicDependencyDetail[];
+  readonly capabilities: readonly PublicCapabilityDetail[];
+}
+
 export interface DependencyPublicResponse {
   readonly status: 200 | 503;
   readonly headers: Readonly<Record<string, string>>;
-  readonly body: ReturnType<typeof buildStatusResponse>["body"];
+  readonly body:
+    | (ReturnType<typeof buildStatusResponse>["body"] & { readonly details?: PublicDependencyHealthDetails })
+    | { readonly error: "status_unavailable" };
 }
 
 /**
@@ -81,6 +102,31 @@ export interface DependencyStatusOptions {
   readonly capabilities?: readonly CapabilityDependency[];
 }
 
+export function buildDependencyHealthDetails(
+  signals: DependencyHealthInput,
+  graph: readonly CapabilityDependency[] = DEFAULT_CAPABILITY_GRAPH
+): PublicDependencyHealthDetails {
+  const dependencies: PublicDependencyDetail[] = PUBLIC_DEPENDENCIES.map((id) => {
+    const signal = Object.hasOwn(signals, id) ? signals[id] : undefined;
+    const status: ComponentStatus =
+      signal === "healthy" ? "operational" :
+      signal === "down" ? "major_outage" : "degraded";
+    return {
+      id,
+      name: id === "horizon" ? "Horizon API" : "Soroban RPC",
+      status
+    };
+  });
+  const capabilities: PublicCapabilityDetail[] = graph.map((node) => ({
+    id: node.id,
+    name: node.name,
+    status: deriveCapabilityStatus(node, signals),
+    requires: node.requires,
+    optional: node.optional ?? []
+  }));
+  return { dependencies, capabilities };
+}
+
 export function buildDependencyPublicStatus(
   env: ServiceEnv,
   now: number,
@@ -114,7 +160,15 @@ export function buildDependencyPublicStatus(
   const components = [...dependencyComponents, ...capabilityComponents];
   const trusted: TrustedStatusState = { components, incidents: [], maintenance: [] };
   const response = buildStatusResponse(env, now, trusted);
-  return { status: response.status, headers: response.headers, body: response.body };
+  if ("error" in response.body) {
+    return { status: response.status, headers: response.headers, body: response.body };
+  }
+  const details = buildDependencyHealthDetails(signals, graph);
+  return {
+    status: response.status,
+    headers: response.headers,
+    body: { ...response.body, details }
+  };
 }
 
 /**
