@@ -149,7 +149,7 @@ export async function checkEnvironmentVariables(): Promise<DiagnosticCheckResult
           warnings.push(`Mainnet endpoint '${key}' uses unencrypted 'http:'; use 'https:' for public Stellar mainnet endpoints.`);
         }
       } catch {
-        failures.push(`Endpoint '${key}' is not a valid URL: '${val}'`);
+        failures.push(`Endpoint '${key}' is not a valid URL.`);
       }
     }
   }
