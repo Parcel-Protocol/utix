@@ -50,7 +50,9 @@ import { manifest as preconditionsExplainer } from "@/features/preconditions-exp
 import { manifest as priceFractionLab } from "@/features/price-fraction-lab/manifest";
 import { manifest as reserveCalculator } from "@/features/reserve-calculator/manifest";
 import { manifest as resultCodeExplainer } from "@/features/result-code-explainer/manifest";
+import { manifest as scvalCodec } from "@/features/scval-codec/manifest";
 import { manifest as sep10Inspector } from "@/features/sep10-inspector/manifest";
+import { manifest as sep12Fields } from "@/features/sep12-fields/manifest";
 import { manifest as sep7SignatureVerifier } from "@/features/sep7-signature-verifier/manifest";
 import { manifest as sequenceInspector } from "@/features/sequence-inspector/manifest";
 import { manifest as signatureVerifier } from "@/features/signature-verifier/manifest";
@@ -124,7 +126,9 @@ export const generatedManifests: FeatureManifest[] = [
   priceFractionLab,
   reserveCalculator,
   resultCodeExplainer,
+  scvalCodec,
   sep10Inspector,
+  sep12Fields,
   sep7SignatureVerifier,
   sequenceInspector,
   signatureVerifier,
