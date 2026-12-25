@@ -24,7 +24,7 @@ async function failuresBeforeSuccess(engine: FailureInjectionEngine, step: strin
   return failures;
 }
 
-describe("rare-failure fixture generator (#448)", () => {
+describe("rare-failure fixture generator (#448, #559)", () => {
   describe("normal path", () => {
     it("is deterministic: same seed yields identical fixtures", () => {
       expect(generateRareFailureCorpus(42, 25, options)).toEqual(generateRareFailureCorpus(42, 25, options));
