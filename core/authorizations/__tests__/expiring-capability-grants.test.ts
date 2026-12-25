@@ -8,7 +8,7 @@ import {
   verifyCapabilityGrant
 } from "../capabilities";
 
-describe("expiring capability grants for sensitive actions (#434)", () => {
+describe("expiring capability grants for sensitive actions (#434, #594)", () => {
   const maintainer = { id: "maint-1", role: "maintainer" as const };
   const granteeUser = "operator-99";
   const sensitiveAction = "admin:emergency_recovery";
@@ -96,12 +96,12 @@ describe("expiring capability grants for sensitive actions (#434)", () => {
       expect(issueRes.ok).toBe(true);
       if (!issueRes.ok) return;
 
-      // Check after expiration instant
+      // Expiration is inclusive: a grant cannot be used at expiresAt.
       const verifyRes = verifyCapabilityGrant(store, {
         id: issueRes.value.id,
         grantee: granteeUser,
         capability: sensitiveAction,
-        now: "2026-01-01T00:05:00.000Z"
+        now: "2026-01-01T00:00:00.100Z"
       });
 
       expect(verifyRes.ok).toBe(false);

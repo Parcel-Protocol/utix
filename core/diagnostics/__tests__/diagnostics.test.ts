@@ -8,7 +8,7 @@ import {
   runContributorDiagnostics
 } from "../index";
 
-describe("Contributor Diagnostics (#275)", () => {
+describe("Contributor Diagnostics (#275, #592)", () => {
   const root = path.resolve(__dirname, "../../..");
 
   it("evaluates contributor diagnostics across all categories", async () => {
@@ -54,6 +54,22 @@ describe("Contributor Diagnostics (#275)", () => {
       const res = await checkEnvironmentVariables();
       expect(res.status).toBe("fail");
       expect(res.message).toContain("embedded credentials");
+    } finally {
+      if (prevUrl === undefined) delete process.env.NEXT_PUBLIC_HORIZON_TESTNET_URL;
+      else process.env.NEXT_PUBLIC_HORIZON_TESTNET_URL = prevUrl;
+    }
+  });
+
+  it("redacts malformed endpoint values that may contain credentials", async () => {
+    const prevUrl = process.env.NEXT_PUBLIC_HORIZON_TESTNET_URL;
+    const sensitiveValue = "https://bad host/?token=diagnostic-auth-redaction-test";
+    try {
+      process.env.NEXT_PUBLIC_HORIZON_TESTNET_URL = sensitiveValue;
+      const res = await checkEnvironmentVariables();
+
+      expect(res.status).toBe("fail");
+      expect(res.message).toContain("NEXT_PUBLIC_HORIZON_TESTNET_URL");
+      expect(JSON.stringify(res)).not.toContain(sensitiveValue);
     } finally {
       if (prevUrl === undefined) delete process.env.NEXT_PUBLIC_HORIZON_TESTNET_URL;
       else process.env.NEXT_PUBLIC_HORIZON_TESTNET_URL = prevUrl;
