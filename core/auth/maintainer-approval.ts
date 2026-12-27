@@ -15,7 +15,8 @@
 
 import { Keypair, StrKey } from "@stellar/stellar-sdk";
 import { sha256Hex } from "@/core/ledger/sha256";
-import { recordAudit, type AuditEvent } from "@/core/audit/audit";
+import { recordAudit, type AuditEvent, type AuditReceiptSigner, type SignedAuditReceipt } from "@/core/audit/audit";
+import { createSignedAuditReceipt, verifySignedAuditReceipt } from "@/core/audit/signed-receipt";
 import type { AuthContext } from "@/core/auth/middleware";
 import {
   DestructiveActionPreviewEngine,
@@ -80,6 +81,9 @@ export interface ApprovalReceipt {
   error?: string;
   receiptDigest: string;
   auditEventId?: string;
+  /** Ed25519-signed audit receipt attached to the audit event, present when the
+   *  manager was constructed with a signer. */
+  signedReceipt?: SignedAuditReceipt;
 }
 
 export interface ProposeIntentParams {
@@ -95,6 +99,17 @@ export interface ProposeIntentParams {
 export interface ApprovalFlowOptions {
   now?: () => Date;
   defaultExpiryMs?: number;
+  /**
+   * When provided, every audit event recorded for a maintainer action is
+   * signed with this signer and the resulting `SignedAuditReceipt` is stored
+   * in `ApprovalReceipt.signedReceipt` and attached to the `AuditEvent`.
+   */
+  signer?: AuditReceiptSigner;
+  /**
+   * Map of signerId → PEM public key used to verify receipts inline after
+   * signing. Must include the public key for `signer.signerId`.
+   */
+  trustedPublicKeys?: Readonly<Record<string, string>>;
 }
 
 export interface ProtectedActionRequest {
@@ -301,6 +316,10 @@ export class MaintainerApprovalManager {
 
   /**
    * Executes an approved intent with protective guardrails and generates an audit receipt.
+   * When the manager was constructed with a `signer`, the audit event is signed
+   * with an Ed25519 `SignedAuditReceipt` and the signature is verified inline
+   * before the receipt is returned. A signing failure is non-fatal for the
+   * execution itself but is recorded on the receipt as `signedReceipt: undefined`.
    * Time complexity: O(1) + actionHandler execution time.
    * Space complexity: O(1).
    */
@@ -362,23 +381,45 @@ export class MaintainerApprovalManager {
     });
     const receiptDigest = sha256Hex(receiptPayload);
 
-    // Record into Utix audit trail
+    // Build the audit input fields shared between the signed and unsigned paths.
+    const auditInput = {
+      action: "admin.config_changed" as const,
+      actor: { kind: "maintainer" as const, id: executorPublicKey },
+      scope: "maintainer" as const,
+      target: { kind: intent.action, id: intent.target },
+      reason: intent.reason.slice(0, 64).replace(/[^a-z0-9_.:-]/gi, "_"),
+      outcome: (isSuccess ? "allowed" : "denied") as "allowed" | "denied",
+      before: { intentStatus: "approved" },
+      after: {
+        intentStatus: intent.status,
+        receiptId,
+        receiptDigest: receiptDigest.slice(0, 32)
+      }
+    };
+
+    // Sign the event when a signer is configured. We build a provisional event
+    // first (without a receipt) so the canonical payload covers all real fields,
+    // then attach the receipt and re-record via recordAudit.
+    let signedReceipt: SignedAuditReceipt | undefined;
     let auditEvent: AuditEvent | undefined;
+
     try {
-      auditEvent = recordAudit({
-        action: "admin.config_changed",
-        actor: { kind: "maintainer", id: executorPublicKey },
-        scope: "maintainer",
-        target: { kind: intent.action, id: intent.target },
-        reason: intent.reason.slice(0, 64).replace(/[^a-z0-9_.:-]/gi, "_"),
-        outcome: isSuccess ? "allowed" : "denied",
-        before: { intentStatus: "approved" },
-        after: {
-          intentStatus: intent.status,
-          receiptId,
-          receiptDigest: receiptDigest.slice(0, 32)
+      if (this.options.signer && this.options.trustedPublicKeys) {
+        const { createIsolatedAuditTrail } = await import("@/core/audit/audit");
+        const provisional = createIsolatedAuditTrail().record(auditInput);
+        if (provisional.ok) {
+          const candidate = createSignedAuditReceipt(provisional.value, this.options.signer);
+          if (verifySignedAuditReceipt(
+            { ...provisional.value, receipt: candidate },
+            this.options.trustedPublicKeys
+          )) {
+            signedReceipt = candidate;
+          }
         }
-      });
+        auditEvent = recordAudit({ ...auditInput, receipt: signedReceipt });
+      } else {
+        auditEvent = recordAudit(auditInput);
+      }
     } catch {
       // Audit record failure should not crash execution receipt
     }
@@ -400,7 +441,8 @@ export class MaintainerApprovalManager {
       executionOutput,
       error: executionError,
       receiptDigest,
-      auditEventId: auditEvent?.id
+      auditEventId: auditEvent?.id,
+      signedReceipt
     };
 
     this.receipts.set(receiptId, receipt);
