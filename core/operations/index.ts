@@ -109,4 +109,15 @@ export {
   type SideEffectExecutionErrorCode
 } from "@/core/operations/durable-checkpoints";
 
+export {
+  createMemoryAnalysisCheckpointStore,
+  createStorageAnalysisCheckpointStore,
+  resumeCheckpointedAnalysisAuthorized,
+  runCheckpointedAnalysis,
+  type AnalysisCheckpoint,
+  type AnalysisCheckpointError,
+  type AnalysisCheckpointStore,
+  type AnalysisStage
+} from "@/core/operations/analysis-checkpoints";
+
 

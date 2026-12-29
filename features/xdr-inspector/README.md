@@ -40,3 +40,20 @@ design.
 Envelopes are built with the SDK from fixed raw seeds rather than hard-coded
 base64, so every fixture is genuinely well-formed and identical on every
 machine.
+
+## Decode performance budget (#596)
+
+The performance suite exercises the largest standard envelope fixture (100
+operations) for 12 runs and fails if any decode exceeds 250 ms. The 16 ms frame
+target is reported separately: missing that target is acceptable on slower CI
+hosts because the inspector has a worker decode path; exceeding the hard limit
+is not. Malformed oversized or invalid input is rejected by schema validation
+before XDR decoding, and a retry starts from fresh validated input.
+
+Decoding is local and does not require wallet authorization. A decoded
+signature count is informational only; callers must never treat this budget
+check or a successful decode as signature verification or authorization to
+sign/submit. If a budget fails, keep the 64 KiB input ceiling, profile before
+changing parser behavior, and prefer the worker path or optimization. Rollback
+is simply reverting the benchmark threshold/optimization; the decoder API and
+its current result contract do not change.
