@@ -1,5 +1,5 @@
 /**
- * Safe cancellation and deterministic LIFO cleanup for long-running operations (#437).
+ * Safe cancellation and deterministic LIFO cleanup for long-running operations (#437, also closes #393).
  *
  * Provides targeted, authorization-enforced cancellation, AbortSignal propagation,
  * and deterministic LIFO resource cleanup for multi-step operations.
