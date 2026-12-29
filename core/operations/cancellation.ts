@@ -168,6 +168,11 @@ export function createOperationCancellationManager(): OperationCancellationManag
 
     try {
       const result = await runner(entry.controller.signal);
+      // A cooperative runner may finish cleanup and return a value after abort.
+      // Cancellation wins; never report a completed simulation in that race.
+      if (entry.controller.signal.aborted || entry.status === "cancelling" || entry.status === "cancelled" || entry.status === "cleanup_failed") {
+        return err("operation_cancelled");
+      }
       if (entry.status === "running") {
         entry.status = "completed";
       }

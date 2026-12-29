@@ -3,6 +3,8 @@ import { inspectEnvelope } from "@/features/xdr-inspector/lib/xdrInspector";
 import { parseXdrInput } from "@/features/xdr-inspector/schema";
 import { largeEnvelopeXdr, paymentXdr } from "@/features/xdr-inspector/fixtures/xdrInspector.fixture";
 
+/** CI-safe ceiling for synchronous decoding of the largest supported envelope. */
+export const WORST_CASE_DECODE_BUDGET_MS = 250;
 const FRAME_BUDGET_MS = 16;
 
 describe("XDR decoding performance", () => {
@@ -18,11 +20,11 @@ describe("XDR decoding performance", () => {
     expect(elapsed).toBeLessThan(FRAME_BUDGET_MS);
   });
 
-  it("documents 100-operation transaction decoding time", () => {
+  it("keeps the 100-operation worst case within the decode budget", () => {
     const parsed = parseXdrInput(largeEnvelopeXdr);
     if (!parsed.ok) throw new Error("fixture failed to parse");
 
-    const iterations = 10;
+    const iterations = 12;
     const times: number[] = [];
 
     for (let i = 0; i < iterations; i++) {
@@ -38,14 +40,23 @@ describe("XDR decoding performance", () => {
     const max = Math.max(...times);
 
     console.log(`
-XDR Decoding Benchmark (100 operations):
+XDR Decoding Budget (100 operations, ${largeEnvelopeXdr.length} chars):
   Average: ${avg.toFixed(2)}ms
   Max: ${max.toFixed(2)}ms
-  Frame budget (16ms): ${max <= FRAME_BUDGET_MS ? "✓ PASS" : "✗ FAIL"}
+  Frame target (16ms): ${max <= FRAME_BUDGET_MS ? "✓ PASS" : "exceeded (worker path available)"}
+  Hard decode budget (${WORST_CASE_DECODE_BUDGET_MS}ms): ${max <= WORST_CASE_DECODE_BUDGET_MS ? "✓ PASS" : "✗ FAIL"}
     `);
 
-    if (max > FRAME_BUDGET_MS) {
-      console.warn(`⚠ 100-operation transaction decoding exceeded frame budget by ${(max - FRAME_BUDGET_MS).toFixed(2)}ms`);
-    }
+    expect(max).toBeLessThan(WORST_CASE_DECODE_BUDGET_MS);
+  });
+
+  it("fails malformed worst-case input predictably and can retry a valid input", () => {
+    const malformed = `${largeEnvelopeXdr.slice(0, -4)}!!!!`;
+    const rejected = parseXdrInput(malformed);
+    expect(rejected.ok).toBe(false);
+
+    const retry = parseXdrInput(largeEnvelopeXdr);
+    expect(retry.ok).toBe(true);
+    if (retry.ok) expect(inspectEnvelope(retry.value).ok).toBe(true);
   });
 });
